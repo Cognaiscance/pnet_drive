@@ -76,7 +76,7 @@ fn main() {
     let pull_watch = Arc::clone(&watch);
     let pull_folder = folder.clone();
     thread::spawn(move || pull_loop(push, pull_folder, pull_watch));
-    let mut sent: HashSet<[u8; 32]> = HashSet::new();
+    let mut index_gen: u64 = 1;
 
     loop {
         thread::sleep(Duration::from_secs(2));
@@ -103,33 +103,29 @@ fn main() {
             log::error!("[drive-client] no drive server is approved yet");
             continue;
         };
-        if changes.is_empty() {
-            watch.lock().unwrap_or_else(|err| err.into_inner()).commit();
-        }
+        let mut waiting = HashSet::new();
         let mut failed = false;
-        if !changes.is_empty() {
         for change in &changes {
-            let have = match change {
-                Change::File { bytes, .. } => sent.contains(&sync::content_hash(bytes)),
-                _ => false,
-            };
-            let mut sent_ok = true;
-            for packet in sync::encode(change, have) {
+            for packet in sync::encode(change, false) {
                 if let Err(err) = node.send(&token, &peer.device, &peer.app, &packet) {
                     log::error!("[drive-client] send: {err}");
                     failed = true;
-                    sent_ok = false;
                 }
             }
-            if sent_ok {
-                if let Change::File { bytes, .. } = change {
-                    sent.insert(sync::content_hash(bytes));
+            match change {
+                Change::File { path, .. } | Change::Mkdir(path) => {
+                    waiting.insert(path.clone());
+                    log::info!("[drive-client] reported {path}");
                 }
+                Change::Delete(path) => log::info!("[drive-client] reported delete {path}"),
             }
-            log::info!("[drive-client] reported a change");
         }
-            if !failed {
-                watch.lock().unwrap_or_else(|err| err.into_inner()).commit();
+        {
+            let mut watch = watch.lock().unwrap_or_else(|err| err.into_inner());
+            if changes.is_empty() {
+                watch.commit();
+            } else {
+                watch.commit_pending(&waiting);
             }
         }
         if failed {
@@ -142,12 +138,13 @@ fn main() {
                 continue;
             }
         };
-        for packet in sync::index_packets(&paths) {
+        for packet in sync::index_packets(&paths, index_gen) {
             if let Err(err) = node.send(&token, &peer.device, &peer.app, &packet) {
                 log::error!("[drive-client] index: {err}");
                 break;
             }
         }
+        index_gen = index_gen.wrapping_add(1);
     }
 }
 
@@ -161,6 +158,11 @@ fn pull_loop(socket: std::net::UdpSocket, folder: std::path::PathBuf, watch: Arc
                     continue;
                 };
                 let mut watch = watch.lock().unwrap_or_else(|err| err.into_inner());
+                if let Some((path, hash)) = sync::parse_stored(&push.payload) {
+                    watch.stored(&path, hash);
+                    log::info!("[drive-client] server stored {path}");
+                    continue;
+                }
                 match down.apply(&folder, &push.payload) {
                     Ok(paths) => {
                         for path in paths {

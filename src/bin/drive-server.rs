@@ -115,8 +115,15 @@ fn push_loop(
                     inbox.apply(&mut guard, &push.payload, store::now_ms())
                 };
                 match reply {
-                    Ok(changes) if changes.is_empty() => {}
-                    Ok(changes) => send_missing(&node, &token, &push.sender_app, &changes),
+                    Ok(changes) => {
+                        let stored = inbox.take_stored();
+                        if !stored.is_empty() {
+                            send_stored(&node, &token, &push.sender_app, &stored);
+                        }
+                        if !changes.is_empty() {
+                            send_missing(&node, &token, &push.sender_app, &changes);
+                        }
+                    }
                     Err(err) => log::error!("[drive-server] report: {err}"),
                 }
             }
@@ -157,6 +164,36 @@ fn send_missing(
         }
     }
     log::info!("[drive-server] sent {} missing paths", changes.len());
+}
+
+fn send_stored(
+    node: &pnet_drive::node::NodeClient,
+    token: &[u8; 16],
+    app_id: &[u8; 16],
+    stored: &[(String, [u8; 32])],
+) {
+    let device = match node.get_data(token).and_then(|reply| {
+        pnet_drive::directory::parse_get_data(&reply)
+            .map_err(|_| pnet_drive::node::NodeError::Unexpected)
+    }) {
+        Ok(dir) => pnet_drive::directory::client_device(&dir, app_id),
+        Err(err) => {
+            log::error!("[drive-server] directory: {err}");
+            None
+        }
+    };
+    let Some(device) = device else {
+        log::error!("[drive-server] the report did not come from an approved drive client");
+        return;
+    };
+    for (path, hash) in stored {
+        let packet = pnet_drive::sync::stored_packet(path, hash);
+        if let Err(err) = node.send(token, &device, app_id, &packet) {
+            log::error!("[drive-server] confirm: {err}");
+            continue;
+        }
+        log::info!("[drive-server] stored {path}");
+    }
 }
 
 fn http_loop(listener: TcpListener, store: Arc<Mutex<Store>>) {
