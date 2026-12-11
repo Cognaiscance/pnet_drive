@@ -244,6 +244,20 @@ impl Report {
             self.packets = encode(change, false);
         }
     }
+
+    /// Start `changes` only when nothing is already going out.
+    ///
+    /// A client index arrives every couple of seconds. Replacing an unfinished
+    /// report would send the first packets of the file again and never the rest.
+    pub fn offer(slot: &mut Option<Self>, changes: Vec<Change>) {
+        if changes.is_empty() {
+            return;
+        }
+        if slot.as_ref().is_some_and(|report| !report.is_done()) {
+            return;
+        }
+        *slot = Some(Self::new(changes));
+    }
 }
 
 fn change_path(change: &Change) -> &str {
@@ -1439,6 +1453,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&restart_root);
+    }
+
+    #[test]
+    fn the_next_index_does_not_restart_an_unfinished_download() {
+        let bytes = vec![4u8; CHUNK * 220];
+        let mut slot = None;
+        Report::offer(
+            &mut slot,
+            vec![Change::File {
+                path: "nightblood.sc".into(),
+                bytes: bytes.clone(),
+            }],
+        );
+        let first = slot.as_ref().unwrap().current().unwrap().to_vec();
+        assert!(slot.as_mut().unwrap().accepted().is_none());
+        let continued = slot.as_ref().unwrap().current().unwrap().to_vec();
+        assert_ne!(first, continued);
+        Report::offer(
+            &mut slot,
+            vec![Change::File {
+                path: "nightblood.sc".into(),
+                bytes,
+            }],
+        );
+        assert_eq!(slot.as_ref().unwrap().current().unwrap(), continued.as_slice());
+        Report::offer(&mut slot, Vec::new());
+        assert_eq!(slot.as_ref().unwrap().current().unwrap(), continued.as_slice());
     }
 
     fn pull(store: &Store, root: &Path, watch: &mut Watch, down: &mut Downloader) {

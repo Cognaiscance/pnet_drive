@@ -4,12 +4,12 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pnet_drive::node::{self, NodeClient};
 use pnet_drive::page;
 use pnet_drive::store::{self, Store};
-use pnet_drive::sync::Inbox;
+use pnet_drive::sync::{self, Inbox, Report};
 use pnet_drive::{
     DEFAULT_HTTP_PORT, DEFAULT_SERVER_PUSH, SERVER_ALIAS, WEB_SLUG, WEB_TITLE,
 };
@@ -104,27 +104,25 @@ fn push_loop(
 ) {
     let mut inbox = Inbox::new();
     let mut buf = [0u8; 8192];
+    let mut outbound: Option<Outbound> = None;
     loop {
         match socket.recv(&mut buf) {
             Ok(n) => {
-                let Some(push) = node::parse_push(&buf[..n]) else {
-                    continue;
-                };
-                let reply = {
-                    let mut guard = store.lock().unwrap_or_else(|err| err.into_inner());
-                    inbox.apply(&mut guard, &push.payload, store::now_ms())
-                };
-                match reply {
-                    Ok(changes) => {
-                        let stored = inbox.take_stored();
-                        if !stored.is_empty() {
-                            send_stored(&node, &token, &push.sender_app, &stored);
+                if let Some(push) = node::parse_push(&buf[..n]) {
+                    let reply = {
+                        let mut guard = store.lock().unwrap_or_else(|err| err.into_inner());
+                        inbox.apply(&mut guard, &push.payload, store::now_ms())
+                    };
+                    match reply {
+                        Ok(changes) => {
+                            let stored = inbox.take_stored();
+                            if !stored.is_empty() {
+                                send_stored(&node, &token, &push.sender_app, &stored);
+                            }
+                            offer_download(&mut outbound, push.sender_app, changes);
                         }
-                        if !changes.is_empty() {
-                            send_missing(&node, &token, &push.sender_app, &changes);
-                        }
+                        Err(err) => log::error!("[drive-server] report: {err}"),
                     }
-                    Err(err) => log::error!("[drive-server] report: {err}"),
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -133,37 +131,110 @@ fn push_loop(
                 thread::sleep(Duration::from_millis(200));
             }
         }
+        send_outbound(&node, &token, &mut outbound);
     }
 }
 
-fn send_missing(
-    node: &pnet_drive::node::NodeClient,
-    token: &[u8; 16],
-    app_id: &[u8; 16],
-    changes: &[pnet_drive::sync::Change],
-) {
-    let device = match node.get_data(token).and_then(|reply| {
+struct Outbound {
+    app_id: [u8; 16],
+    report: Report,
+    next_tick: Instant,
+}
+
+fn offer_download(outbound: &mut Option<Outbound>, app_id: [u8; 16], changes: Vec<sync::Change>) {
+    if outbound.as_ref().is_some_and(|item| !item.report.is_done()) {
+        return;
+    }
+    let mut report = None;
+    Report::offer(&mut report, changes);
+    let Some(report) = report else {
+        return;
+    };
+    *outbound = Some(Outbound {
+        app_id,
+        report,
+        next_tick: Instant::now(),
+    });
+}
+
+fn send_outbound(node: &NodeClient, token: &[u8; 16], outbound: &mut Option<Outbound>) {
+    if outbound.as_ref().is_some_and(|item| item.report.is_done()) {
+        *outbound = None;
+        return;
+    }
+    let due = outbound
+        .as_ref()
+        .is_some_and(|item| Instant::now() >= item.next_tick);
+    if !due {
+        return;
+    }
+    let app_id = outbound.as_ref().unwrap().app_id;
+    let Some(device) = client_device(node, token, &app_id) else {
+        if let Some(current) = outbound.as_mut() {
+            current.next_tick = Instant::now() + Duration::from_secs(1);
+        }
+        return;
+    };
+    let done = {
+        let Some(current) = outbound.as_mut() else {
+            return;
+        };
+        let mut sent = 0;
+        while sent < sync::SENDS_PER_TICK {
+            let Some(packet) = current.report.current().map(|item| item.to_vec()) else {
+                break;
+            };
+            match node.send(token, &device, &app_id, &packet) {
+                Ok(()) => {
+                    if let Some(done) = current.report.accepted() {
+                        if done.delete {
+                            log::info!("[drive-server] sent delete {}", done.path);
+                        } else {
+                            log::info!("[drive-server] sent {}", done.path);
+                        }
+                    }
+                    sent += 1;
+                }
+                Err(err) if err.is_rate_limited() => {
+                    log::warn!(
+                        "[drive-server] local node rate limit; the rest waits for the next tick"
+                    );
+                    break;
+                }
+                Err(err) => {
+                    log::error!("[drive-server] send file: {err}");
+                    break;
+                }
+            }
+        }
+        let done = current.report.is_done();
+        if !done {
+            current.next_tick = Instant::now() + Duration::from_secs(1);
+        }
+        done
+    };
+    if done {
+        *outbound = None;
+    }
+}
+
+fn client_device(node: &NodeClient, token: &[u8; 16], app_id: &[u8; 16]) -> Option<[u8; 16]> {
+    match node.get_data(token).and_then(|reply| {
         pnet_drive::directory::parse_get_data(&reply)
             .map_err(|_| pnet_drive::node::NodeError::Unexpected)
     }) {
-        Ok(dir) => pnet_drive::directory::client_device(&dir, app_id),
+        Ok(dir) => {
+            let device = pnet_drive::directory::client_device(&dir, app_id);
+            if device.is_none() {
+                log::error!("[drive-server] the report did not come from an approved drive client");
+            }
+            device
+        }
         Err(err) => {
             log::error!("[drive-server] directory: {err}");
             None
         }
-    };
-    let Some(device) = device else {
-        log::error!("[drive-server] the report did not come from an approved drive client");
-        return;
-    };
-    for change in changes {
-        for packet in pnet_drive::sync::encode(change, false) {
-            if let Err(err) = node.send(token, &device, app_id, &packet) {
-                log::error!("[drive-server] send file: {err}");
-            }
-        }
     }
-    log::info!("[drive-server] sent {} missing paths", changes.len());
 }
 
 fn send_stored(
@@ -172,18 +243,7 @@ fn send_stored(
     app_id: &[u8; 16],
     stored: &[(String, [u8; 32])],
 ) {
-    let device = match node.get_data(token).and_then(|reply| {
-        pnet_drive::directory::parse_get_data(&reply)
-            .map_err(|_| pnet_drive::node::NodeError::Unexpected)
-    }) {
-        Ok(dir) => pnet_drive::directory::client_device(&dir, app_id),
-        Err(err) => {
-            log::error!("[drive-server] directory: {err}");
-            None
-        }
-    };
-    let Some(device) = device else {
-        log::error!("[drive-server] the report did not come from an approved drive client");
+    let Some(device) = client_device(node, token, app_id) else {
         return;
     };
     for (path, hash) in stored {
