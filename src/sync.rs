@@ -1304,6 +1304,143 @@ mod tests {
         let _ = fs::remove_dir_all(&restart_dir);
     }
 
+    /// One server tick of a download: at most [`SENDS_PER_TICK`] packets, and
+    /// only while the node bucket still has a token. Finished paths are the
+    /// ones the client would mark quiet.
+    fn tick_down(
+        report: &mut Report,
+        root: &Path,
+        down: &mut Downloader,
+        bucket: &mut SendBucket,
+        now: f64,
+    ) -> (usize, Vec<String>) {
+        let mut sent = 0;
+        let mut written = Vec::new();
+        while sent < SENDS_PER_TICK {
+            if !bucket.try_take(now) {
+                break;
+            }
+            let Some(packet) = report.current().map(|packet| packet.to_vec()) else {
+                break;
+            };
+            written.extend(down.apply(root, &packet).unwrap());
+            report.accepted();
+            sent += 1;
+        }
+        (sent, written)
+    }
+
+    /// The client lists its folder and the server answers with what that
+    /// folder does not have. A fresh inbox matches one index generation.
+    fn server_reply(store: &mut Store, have: &[String]) -> Vec<Change> {
+        let mut inbox = Inbox::new();
+        let mut changes = Vec::new();
+        for packet in index_packets(have, 1) {
+            changes.extend(inbox.apply(store, &packet, 1).unwrap());
+        }
+        changes
+    }
+
+    #[test]
+    fn the_server_sends_a_missing_tree_and_the_client_does_not_upload_it() {
+        let dir = scratch();
+        let mut store = Store::open(&dir).unwrap();
+        let note = b"hello".to_vec();
+        let blade = vec![9u8; CHUNK * 90];
+        store.mkdir("solidcraft", &[0u8; 16]).unwrap();
+        store.mkdir("solidcraft/bas", &[0u8; 16]).unwrap();
+        store
+            .put_file("solidcraft/bas/note.txt", &note, &[0u8; 16])
+            .unwrap();
+        store
+            .put_file("solidcraft/bas/blade.bin", &blade, &[0u8; 16])
+            .unwrap();
+
+        let root = scratch();
+        local::ensure(&root).unwrap();
+        let mut watch = Watch::new();
+        watch.poll(&root).unwrap();
+        watch.commit();
+        let changes = server_reply(&mut store, &[]);
+        assert!(changes.iter().any(|change| matches!(change, Change::File { path, .. } if path == "solidcraft/bas/blade.bin")));
+        assert!(changes.iter().any(|change| matches!(change, Change::Mkdir(path) if path == "solidcraft")));
+
+        let mut report = Report::new(changes);
+        let mut down = Downloader::new();
+        let mut bucket = SendBucket::new();
+        let (sent, written) = tick_down(&mut report, &root, &mut down, &mut bucket, 0.0);
+        assert_eq!(sent, SENDS_PER_TICK);
+        for path in &written {
+            watch.quiet(path);
+        }
+        assert!(root.join("solidcraft").is_dir());
+        assert!(root.join("solidcraft/bas").is_dir());
+        assert_eq!(fs::read(root.join("solidcraft/bas/note.txt")).unwrap(), note);
+        assert!(!root.join("solidcraft/bas/blade.bin").exists());
+
+        let (sent, written) = tick_down(&mut report, &root, &mut down, &mut bucket, 1.0);
+        assert!(sent < SENDS_PER_TICK);
+        assert!(report.is_done());
+        for path in &written {
+            watch.quiet(path);
+        }
+        assert_eq!(fs::read(root.join("solidcraft/bas/blade.bin")).unwrap(), blade);
+        assert!(watch.poll(&root).unwrap().is_empty());
+
+        let have = local::list(&root)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect::<Vec<_>>();
+        assert!(server_reply(&mut store, &have).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_download_bigger_than_the_burst_finishes_on_later_ticks() {
+        let dir = scratch();
+        let mut store = Store::open(&dir).unwrap();
+        let bytes = vec![4u8; CHUNK * 220];
+        store.put_file("nightblood.sc", &bytes, &[0u8; 16]).unwrap();
+        let changes = server_reply(&mut store, &[]);
+        let packets = encode(&changes[0], false);
+        assert!(packets.len() > 200, "the file has to be larger than one burst");
+
+        let root = scratch();
+        local::ensure(&root).unwrap();
+        let mut report = Report::new(changes);
+        let mut down = Downloader::new();
+        let mut bucket = SendBucket::new();
+        let mut now = 0.0;
+        for _ in 0..4 {
+            tick_down(&mut report, &root, &mut down, &mut bucket, now);
+            now += 1.0;
+        }
+        assert!(report.is_done());
+        assert_eq!(fs::read(root.join("nightblood.sc")).unwrap(), bytes);
+
+        let restart_root = scratch();
+        local::ensure(&restart_root).unwrap();
+        let mut restart_down = Downloader::new();
+        let mut restart_bucket = SendBucket::new();
+        now = 0.0;
+        for _ in 0..6 {
+            let mut index = 0;
+            while index < packets.len() && restart_bucket.try_take(now) {
+                restart_down
+                    .apply(&restart_root, &packets[index])
+                    .unwrap();
+                index += 1;
+            }
+            now += 1.0;
+        }
+        assert!(!restart_root.join("nightblood.sc").exists());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&restart_root);
+    }
+
     fn pull(store: &Store, root: &Path, watch: &mut Watch, down: &mut Downloader) {
         let have = local::list(root)
             .unwrap()
