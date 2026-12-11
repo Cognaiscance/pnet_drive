@@ -1,15 +1,15 @@
 //! Registers as drive-client, watches its folder, and reports changes to the holder.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use pnet_drive::directory;
+use pnet_drive::directory::{self, Peer};
 use pnet_drive::local;
 use pnet_drive::node::{self, NodeClient};
-use pnet_drive::sync::{self, Change, Downloader, Watch};
+use pnet_drive::sync::{self, Downloader, Report, Watch};
 use pnet_drive::{CLIENT_ALIAS, DEFAULT_CLIENT_PUSH};
 
 fn main() {
@@ -77,75 +77,119 @@ fn main() {
     let pull_folder = folder.clone();
     thread::spawn(move || pull_loop(push, pull_folder, pull_watch));
     let mut index_gen: u64 = 1;
+    let mut report: Option<Report> = None;
 
     loop {
-        thread::sleep(Duration::from_secs(2));
-        let changes = {
-            let mut watch = watch.lock().unwrap_or_else(|err| err.into_inner());
-            match watch.poll(&folder) {
-                Ok(changes) => changes,
-                Err(err) => {
-                    log::error!("[drive-client] folder {}: {err}", folder.display());
-                    continue;
+        let busy = report.as_ref().is_some_and(|item| !item.is_done());
+        thread::sleep(if busy {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(2)
+        });
+        if !busy {
+            let changes = {
+                let mut watch = watch.lock().unwrap_or_else(|err| err.into_inner());
+                match watch.poll(&folder) {
+                    Ok(changes) => changes,
+                    Err(err) => {
+                        log::error!("[drive-client] folder {}: {err}", folder.display());
+                        continue;
+                    }
                 }
-            }
-        };
-        let holder = match node.get_data(&token).and_then(|reply| {
-            directory::parse_get_data(&reply).map_err(|_| pnet_drive::node::NodeError::Unexpected)
-        }) {
-            Ok(dir) => dir,
-            Err(err) => {
-                log::error!("[drive-client] directory: {err}");
-                continue;
-            }
-        };
-        let Some(peer) = directory::report_server(&holder) else {
-            log::error!("[drive-client] no drive server is approved yet");
-            continue;
-        };
-        let mut waiting = HashSet::new();
-        let mut failed = false;
-        for change in &changes {
-            for packet in sync::encode(change, false) {
-                if let Err(err) = node.send(&token, &peer.device, &peer.app, &packet) {
-                    log::error!("[drive-client] send: {err}");
-                    failed = true;
-                }
-            }
-            match change {
-                Change::File { path, .. } | Change::Mkdir(path) => {
-                    waiting.insert(path.clone());
-                    log::info!("[drive-client] reported {path}");
-                }
-                Change::Delete(path) => log::info!("[drive-client] reported delete {path}"),
-            }
-        }
-        {
-            let mut watch = watch.lock().unwrap_or_else(|err| err.into_inner());
+            };
             if changes.is_empty() {
-                watch.commit();
+                watch.lock().unwrap_or_else(|err| err.into_inner()).commit();
+                if let Some(peer) = holder(&node, &token) {
+                    send_index(&node, &token, &peer, &folder, &mut index_gen);
+                }
             } else {
-                watch.commit_pending(&waiting);
+                let next = Report::new(changes);
+                watch
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .commit_pending(&next.waiting_paths());
+                report = Some(next);
             }
         }
-        if failed {
+        let Some(peer) = holder(&node, &token) else {
             continue;
-        }
-        let paths = match local::list(&folder) {
-            Ok(entries) => entries.into_iter().map(|entry| entry.path).collect::<Vec<_>>(),
-            Err(err) => {
-                log::error!("[drive-client] folder {}: {err}", folder.display());
-                continue;
-            }
         };
-        for packet in sync::index_packets(&paths, index_gen) {
-            if let Err(err) = node.send(&token, &peer.device, &peer.app, &packet) {
-                log::error!("[drive-client] index: {err}");
+        let Some(current) = report.as_mut().filter(|item| !item.is_done()) else {
+            continue;
+        };
+        let mut sent = 0;
+        while sent < sync::SENDS_PER_TICK {
+            let Some(packet) = current.current().map(|item| item.to_vec()) else {
                 break;
+            };
+            match node.send(&token, &peer.device, &peer.app, &packet) {
+                Ok(()) => {
+                    if let Some(done) = current.accepted() {
+                        if done.delete {
+                            log::info!("[drive-client] reported delete {}", done.path);
+                        } else {
+                            log::info!("[drive-client] reported {}", done.path);
+                        }
+                    }
+                    sent += 1;
+                }
+                Err(err) if err.is_rate_limited() => {
+                    log::warn!(
+                        "[drive-client] local node rate limit; the rest waits for the next tick"
+                    );
+                    break;
+                }
+                Err(err) => {
+                    log::error!("[drive-client] send: {err}");
+                    break;
+                }
             }
         }
-        index_gen = index_gen.wrapping_add(1);
+        if report.as_ref().is_some_and(|item| item.is_done()) {
+            report = None;
+        }
     }
+}
+
+fn holder(node: &NodeClient, token: &[u8; 16]) -> Option<Peer> {
+    match node.get_data(token).and_then(|reply| {
+        directory::parse_get_data(&reply).map_err(|_| node::NodeError::Unexpected)
+    }) {
+        Ok(dir) => match directory::report_server(&dir) {
+            Some(peer) => Some(peer),
+            None => {
+                log::error!("[drive-client] no drive server is approved yet");
+                None
+            }
+        },
+        Err(err) => {
+            log::error!("[drive-client] directory: {err}");
+            None
+        }
+    }
+}
+
+fn send_index(
+    node: &NodeClient,
+    token: &[u8; 16],
+    peer: &Peer,
+    folder: &Path,
+    index_gen: &mut u64,
+) {
+    let paths = match local::list(folder) {
+        Ok(entries) => entries.into_iter().map(|entry| entry.path).collect::<Vec<_>>(),
+        Err(err) => {
+            log::error!("[drive-client] folder {}: {err}", folder.display());
+            return;
+        }
+    };
+    for packet in sync::index_packets(&paths, *index_gen) {
+        if let Err(err) = node.send(token, &peer.device, &peer.app, &packet) {
+            log::error!("[drive-client] index: {err}");
+            return;
+        }
+    }
+    *index_gen = index_gen.wrapping_add(1);
 }
 
 fn pull_loop(socket: std::net::UdpSocket, folder: std::path::PathBuf, watch: Arc<Mutex<Watch>>) {

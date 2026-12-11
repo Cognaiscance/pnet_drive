@@ -32,6 +32,27 @@ const FOLDER_ACK: [u8; 32] = [0u8; 32];
 const MAX_FILE: u64 = 32 * 1024 * 1024;
 const INDEX_BUDGET: usize = 3500;
 
+/// Packets one tick may hand to the local node.
+///
+/// The node accepts a burst of 200 sends and then refills 100 per second.
+/// That bucket is shared by every app on this host. One tick stays under the
+/// refill so a large folder does not crowd the others out, and so the node
+/// does not answer `ERR_RATE_LIMITED` for the rest of the file.
+pub const SENDS_PER_TICK: usize = 80;
+
+/// One report of local changes, sent a few packets at a time.
+///
+/// The node drops sends past its rate limit. A later tick continues at the
+/// next unsent packet. Rebuilding the report and starting again at the first
+/// file would repeat the same accepted prefix and never store a file larger
+/// than the burst.
+pub struct Report {
+    changes: Vec<Change>,
+    change_i: usize,
+    packets: Vec<Vec<u8>>,
+    packet_i: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Meta {
     folder: bool,
@@ -165,6 +186,76 @@ impl Default for Watch {
     fn default() -> Self {
         Self::new()
     }
+}
+
+impl Report {
+    pub fn new(changes: Vec<Change>) -> Self {
+        let mut report = Self {
+            changes,
+            change_i: 0,
+            packets: Vec::new(),
+            packet_i: 0,
+        };
+        report.load();
+        report
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.change_i >= self.changes.len()
+    }
+
+    /// Paths still waiting for the server to confirm them.
+    pub fn waiting_paths(&self) -> HashSet<String> {
+        self.changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::File { path, .. } | Change::Mkdir(path) => Some(path.clone()),
+                Change::Delete(_) => None,
+            })
+            .collect()
+    }
+
+    /// The next packet to send. It stays current until [`Report::accepted`].
+    pub fn current(&self) -> Option<&[u8]> {
+        self.packets.get(self.packet_i).map(Vec::as_slice)
+    }
+
+    /// The node accepted [`Report::current`]. Returns the path when that was
+    /// the last packet of one change.
+    pub fn accepted(&mut self) -> Option<Finished> {
+        if self.is_done() {
+            return None;
+        }
+        self.packet_i += 1;
+        if self.packet_i < self.packets.len() {
+            return None;
+        }
+        let delete = matches!(self.changes[self.change_i], Change::Delete(_));
+        let path = change_path(&self.changes[self.change_i]).to_string();
+        self.change_i += 1;
+        self.load();
+        Some(Finished { path, delete })
+    }
+
+    fn load(&mut self) {
+        self.packets.clear();
+        self.packet_i = 0;
+        if let Some(change) = self.changes.get(self.change_i) {
+            self.packets = encode(change, false);
+        }
+    }
+}
+
+fn change_path(change: &Change) -> &str {
+    match change {
+        Change::Mkdir(path) | Change::Delete(path) | Change::File { path, .. } => path,
+    }
+}
+
+/// One local path whose packets have all been accepted by the node.
+pub struct Finished {
+    pub path: String,
+    pub delete: bool,
 }
 
 pub fn encode(change: &Change, have_hash: bool) -> Vec<Vec<u8>> {
@@ -1052,6 +1143,165 @@ mod tests {
         assert_eq!(written, vec!["notes.txt".to_string()]);
         assert_eq!(fs::read(root.join("notes.txt")).unwrap(), bytes);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The local node allows a burst of 200 sends, then 100 per second.
+    struct SendBucket {
+        tokens: f64,
+        last: f64,
+    }
+
+    impl SendBucket {
+        fn new() -> Self {
+            Self {
+                tokens: 200.0,
+                last: 0.0,
+            }
+        }
+
+        fn try_take(&mut self, now: f64) -> bool {
+            let elapsed = now - self.last;
+            self.tokens = (self.tokens + elapsed * 100.0).min(200.0);
+            self.last = now;
+            if self.tokens >= 1.0 {
+                self.tokens -= 1.0;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// One client tick: at most [`SENDS_PER_TICK`] packets, and only while the
+    /// node bucket still has a token.
+    fn tick(
+        report: &mut Report,
+        store: &mut Store,
+        inbox: &mut Inbox,
+        bucket: &mut SendBucket,
+        now: f64,
+    ) -> usize {
+        let mut sent = 0;
+        while sent < SENDS_PER_TICK {
+            if !bucket.try_take(now) {
+                break;
+            }
+            let Some(packet) = report.current().map(|packet| packet.to_vec()) else {
+                break;
+            };
+            inbox.apply(store, &packet, 1).unwrap();
+            report.accepted();
+            sent += 1;
+        }
+        sent
+    }
+
+    #[test]
+    fn file_chunks_fit_in_one_app_payload() {
+        let path = format!("{}blade.sc", "solidcraft/".repeat(20));
+        let packets = encode(
+            &Change::File {
+                path,
+                bytes: vec![1u8; CHUNK],
+            },
+            false,
+        );
+        assert!(packets.len() > 1);
+        assert!(packets.iter().all(|packet| packet.len() <= 4096));
+    }
+
+    #[test]
+    fn one_tick_stays_under_the_node_send_refill() {
+        assert!(SENDS_PER_TICK < 100);
+        assert!(SENDS_PER_TICK <= 200);
+    }
+
+    #[test]
+    fn a_nested_tree_stores_the_files_as_well_as_the_folders() {
+        let dir = scratch();
+        let mut store = Store::open(&dir).unwrap();
+        let note = b"hello".to_vec();
+        let blade = vec![9u8; CHUNK * 90];
+        let mut report = Report::new(vec![
+            Change::Mkdir("solidcraft".into()),
+            Change::Mkdir("solidcraft/bas".into()),
+            Change::File {
+                path: "solidcraft/bas/blade.bin".into(),
+                bytes: blade.clone(),
+            },
+            Change::File {
+                path: "solidcraft/bas/note.txt".into(),
+                bytes: note.clone(),
+            },
+        ]);
+        let mut inbox = Inbox::new();
+        let mut bucket = SendBucket::new();
+        let sent = tick(&mut report, &mut store, &mut inbox, &mut bucket, 0.0);
+        assert_eq!(sent, SENDS_PER_TICK);
+        assert!(matches!(
+            store.get("solidcraft").unwrap().map(|entry| &entry.kind),
+            Some(store::Kind::Folder)
+        ));
+        assert!(matches!(
+            store.get("solidcraft/bas").unwrap().map(|entry| &entry.kind),
+            Some(store::Kind::Folder)
+        ));
+        assert!(store.get("solidcraft/bas/blade.bin").unwrap().is_none());
+        assert!(store.get("solidcraft/bas/note.txt").unwrap().is_none());
+
+        let sent = tick(&mut report, &mut store, &mut inbox, &mut bucket, 1.0);
+        assert!(sent < SENDS_PER_TICK);
+        assert!(report.is_done());
+        assert_eq!(store.read_file("solidcraft/bas/blade.bin").unwrap(), blade);
+        assert_eq!(store.read_file("solidcraft/bas/note.txt").unwrap(), note);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_bigger_than_the_send_burst_finishes_on_later_ticks() {
+        let dir = scratch();
+        let mut store = Store::open(&dir).unwrap();
+        let bytes = vec![4u8; CHUNK * 220];
+        let packets = encode(
+            &Change::File {
+                path: "nightblood.sc".into(),
+                bytes: bytes.clone(),
+            },
+            false,
+        );
+        assert!(packets.len() > 200, "the file has to be larger than one burst");
+        let mut report = Report::new(vec![Change::File {
+            path: "nightblood.sc".into(),
+            bytes: bytes.clone(),
+        }]);
+        let mut inbox = Inbox::new();
+        let mut bucket = SendBucket::new();
+        let mut now = 0.0;
+        for _ in 0..4 {
+            tick(&mut report, &mut store, &mut inbox, &mut bucket, now);
+            now += 1.0;
+        }
+        assert!(report.is_done());
+        assert_eq!(store.read_file("nightblood.sc").unwrap(), bytes);
+
+        let restart_dir = scratch();
+        let mut restart = Store::open(&restart_dir).unwrap();
+        let mut restart_inbox = Inbox::new();
+        let mut restart_bucket = SendBucket::new();
+        now = 0.0;
+        for _ in 0..6 {
+            let mut index = 0;
+            while index < packets.len() && restart_bucket.try_take(now) {
+                restart_inbox
+                    .apply(&mut restart, &packets[index], 1)
+                    .unwrap();
+                index += 1;
+            }
+            now += 1.0;
+        }
+        assert!(restart.get("nightblood.sc").unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&restart_dir);
     }
 
     fn pull(store: &Store, root: &Path, watch: &mut Watch, down: &mut Downloader) {

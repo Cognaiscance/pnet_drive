@@ -41,6 +41,13 @@ impl std::fmt::Display for NodeError {
     }
 }
 
+impl NodeError {
+    /// The local node answered `ERR_RATE_LIMITED` (`0x07`).
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, NodeError::Rejected { code: Some(0x07) })
+    }
+}
+
 pub fn data_dir() -> PathBuf {
     if let Ok(path) = std::env::var("DRIVE_DIR") {
         if !path.is_empty() {
@@ -231,6 +238,13 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rate_limit_is_the_node_reject_code() {
+        assert!(NodeError::Rejected { code: Some(0x07) }.is_rate_limited());
+        assert!(!NodeError::Rejected { code: Some(0x06) }.is_rate_limited());
+        assert!(!NodeError::Timeout.is_rate_limited());
     }
 
     #[test]
