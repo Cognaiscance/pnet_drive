@@ -2,6 +2,9 @@
 //!
 //! Links are relative so they stay under `/apps/drive/` inside the portal frame.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::actions::{Decision, Drive, Kind as MapKind, Notice, Reject};
 use crate::store::{self, Entry, Kind, Store, StoreError, TrashItem};
 
 const WEB_WRITER: [u8; 16] = [0u8; 16];
@@ -386,7 +389,7 @@ details[open] > summary .twist::before { content: "▾"; }
 summary form, .file form { margin-left: auto; }
 "#;
 
-pub fn handle(store: &mut Store, raw: &[u8]) -> Vec<u8> {
+pub fn handle(drive: &mut Drive, store: &mut Store, raw: &[u8]) -> Vec<u8> {
     let partial = wants_partial(raw);
     let Some(req) = parse_request(raw) else {
         return http_response(400, "Bad Request", "<p>Bad request.</p>");
@@ -399,7 +402,18 @@ pub fn handle(store: &mut Store, raw: &[u8]) -> Vec<u8> {
         },
         Req::Mkdir { folder, name } => {
             let back = folder.clone();
-            match child_path(&folder, &name).and_then(|path| store.mkdir(&path, &WEB_WRITER)) {
+            let made = child_path(&folder, &name).and_then(|path| {
+                submit_notice(
+                    drive,
+                    store,
+                    Notice::FolderAdded {
+                        id: page_notice_id(),
+                        path,
+                        device: WEB_WRITER,
+                    },
+                )
+            });
+            match made {
                 Ok(()) if partial => list_page(store, &back, None, true),
                 Ok(()) => redirect(&back),
                 Err(err) => list_page(store, &back, Some(&err.to_string()), partial),
@@ -407,9 +421,7 @@ pub fn handle(store: &mut Store, raw: &[u8]) -> Vec<u8> {
         }
         Req::Upload { folder, name, bytes } => {
             let back = folder.clone();
-            match child_path(&folder, &name)
-                .and_then(|path| store.put_file(&path, &bytes, &WEB_WRITER).map(|_| ()))
-            {
+            match upload_notice(drive, store, &folder, &name, &bytes) {
                 Ok(()) if partial => list_page(store, &back, None, true),
                 Ok(()) => redirect(&back),
                 Err(err) => list_page(store, &back, Some(&err.to_string()), partial),
@@ -418,7 +430,7 @@ pub fn handle(store: &mut Store, raw: &[u8]) -> Vec<u8> {
         Req::Delete { path } => {
             let _ = store.sweep(store::now_ms());
             let back = parent_folder(&path);
-            match store.trash_path(&path, store::now_ms()) {
+            match delete_notice(drive, store, &path) {
                 Ok(()) if partial => list_page(store, &back, None, true),
                 Ok(()) => redirect(&back),
                 Err(err) => list_page(store, &back, Some(&err.to_string()), partial),
@@ -427,13 +439,107 @@ pub fn handle(store: &mut Store, raw: &[u8]) -> Vec<u8> {
         Req::Trash => trash_page(store, None, partial),
         Req::Restore { path } => {
             let _ = store.sweep(store::now_ms());
-            match store.restore(&path) {
+            match submit_notice(
+                drive,
+                store,
+                Notice::Restored {
+                    id: page_notice_id(),
+                    path,
+                },
+            ) {
                 Ok(()) if partial => trash_page(store, None, true),
                 Ok(()) => redirect_trash(),
                 Err(err) => trash_page(store, Some(&err.to_string()), partial),
             }
         }
     }
+}
+
+fn upload_notice(
+    drive: &mut Drive,
+    store: &mut Store,
+    folder: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    if bytes.len() as u64 > 32 * 1024 * 1024 {
+        return Err(StoreError::Io(std::io::Error::other(
+            "upload is larger than 32 MiB",
+        )));
+    }
+    let path = child_path(folder, name)?;
+    let hash = store.keep_blob(bytes)?;
+    let size = bytes.len() as u64;
+    let notice = match drive.get(&path).map(|node| (node.gen, matches!(node.kind, MapKind::Folder))) {
+        Some((_, true)) => return Err(StoreError::IsAFolder),
+        Some((base, false)) => Notice::FileChanged {
+            id: page_notice_id(),
+            path,
+            size,
+            hash,
+            device: WEB_WRITER,
+            base,
+        },
+        None => Notice::FileAdded {
+            id: page_notice_id(),
+            path,
+            size,
+            hash,
+            device: WEB_WRITER,
+        },
+    };
+    submit_notice(drive, store, notice)
+}
+
+fn delete_notice(drive: &mut Drive, store: &mut Store, path: &str) -> Result<(), StoreError> {
+    let path = store::check_path(path)?;
+    let notice = match drive
+        .get(&path)
+        .map(|node| (node.gen, matches!(node.kind, MapKind::Folder)))
+    {
+        Some((base, true)) => Notice::FolderRemoved {
+            id: page_notice_id(),
+            path,
+            base,
+        },
+        Some((base, false)) => Notice::FileRemoved {
+            id: page_notice_id(),
+            path,
+            base,
+        },
+        None => return Err(StoreError::Missing),
+    };
+    submit_notice(drive, store, notice)
+}
+
+fn submit_notice(drive: &mut Drive, store: &mut Store, notice: Notice) -> Result<(), StoreError> {
+    match drive.submit(store, notice) {
+        Ok(Decision::Applied { .. }) => Ok(()),
+        Ok(Decision::Rejected(reason)) => Err(reject_error(reason)),
+        Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
+    }
+}
+
+fn reject_error(reason: Reject) -> StoreError {
+    match reason {
+        Reject::BadPath => StoreError::BadPath,
+        Reject::MissingParent => StoreError::MissingParent,
+        Reject::Missing => StoreError::Missing,
+        Reject::Taken => StoreError::Taken,
+        Reject::IsAFolder => StoreError::IsAFolder,
+        Reject::NotAFolder => StoreError::NotAFolder,
+        Reject::Stale => StoreError::Io(std::io::Error::other("that file changed")),
+        Reject::Hash => StoreError::Io(std::io::Error::other("the file hash does not match")),
+        Reject::TooBig => StoreError::Io(std::io::Error::other("upload is larger than 32 MiB")),
+        Reject::IntoSelf => StoreError::Io(std::io::Error::other(
+            "a folder cannot move into itself",
+        )),
+    }
+}
+
+fn page_notice_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed) | (1_u64 << 63)
 }
 
 fn wants_partial(raw: &[u8]) -> bool {
@@ -827,8 +933,10 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = Store::open(&dir).unwrap();
+        let mut drive = Drive::new();
 
         let mkdir = handle(
+            &mut drive,
             &mut store,
             b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 31\r\n\r\naction=mkdir&folder=&name=notes",
         );
@@ -836,10 +944,11 @@ mod tests {
 
         let body = b"hello drive";
         let upload = upload_request("notes", "a.txt", body);
-        let uploaded = handle(&mut store, &upload);
+        let uploaded = handle(&mut drive, &mut store, &upload);
         assert!(std::str::from_utf8(&uploaded).unwrap().starts_with("HTTP/1.1 303"));
 
         let downloaded = handle(
+            &mut drive,
             &mut store,
             b"GET /file?path=notes%2Fa.txt HTTP/1.1\r\n\r\n",
         );
@@ -848,24 +957,28 @@ mod tests {
         assert_eq!(raw.as_bytes(), body);
 
         let removed = handle(
+            &mut drive,
             &mut store,
             b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 32\r\n\r\naction=delete&path=notes%2Fa.txt",
         );
         assert!(std::str::from_utf8(&removed).unwrap().contains("Location: ?raw=1&path=notes"));
         assert!(store.get("notes/a.txt").unwrap().is_none());
+        assert!(drive.get("notes/a.txt").is_none());
         assert_eq!(store.trash()[0].path, "notes/a.txt");
 
-        let listed = handle(&mut store, b"GET /?trash=1 HTTP/1.1\r\n\r\n");
+        let listed = handle(&mut drive, &mut store, b"GET /?trash=1 HTTP/1.1\r\n\r\n");
         let listed = String::from_utf8_lossy(&listed);
         assert!(listed.contains("notes/a.txt"));
         assert!(listed.contains("Restore"));
 
         let restored = handle(
+            &mut drive,
             &mut store,
             b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 33\r\n\r\naction=restore&path=notes%2Fa.txt",
         );
         assert!(std::str::from_utf8(&restored).unwrap().contains("Location: ?raw=1&trash=1"));
         assert_eq!(store.read_file("notes/a.txt").unwrap(), body);
+        assert!(drive.get("notes/a.txt").is_some());
         assert!(store.trash().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -878,7 +991,9 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = Store::open(&dir).unwrap();
+        let mut drive = Drive::new();
         let made = handle(
+            &mut drive,
             &mut store,
             b"POST /?raw=1&partial=1 HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 33\r\n\r\naction=mkdir&folder=&name=folder1",
         );
@@ -886,7 +1001,7 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200"));
         assert!(text.contains("folder1"));
         assert!(!text.contains("<!DOCTYPE"));
-        let trash = handle(&mut store, b"GET /?raw=1&trash=1&partial=1 HTTP/1.1\r\n\r\n");
+        let trash = handle(&mut drive, &mut store, b"GET /?raw=1&trash=1&partial=1 HTTP/1.1\r\n\r\n");
         let trash = String::from_utf8_lossy(&trash);
         assert!(trash.contains("<h1>Trash</h1>"));
         assert!(trash.contains("href=\"?raw=1\">Drive"));
@@ -899,6 +1014,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pnet-drive-restore-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = Store::open(&dir).unwrap();
+        let mut drive = Drive::new();
         store.put_file("a.txt", b"hello", &[0u8; 16]).unwrap();
         store.trash_path("a.txt", store::now_ms()).unwrap();
         let body = b"--bound\r\nContent-Disposition: form-data; name=\"action\"\r\n\r\nrestore\r\n--bound\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\na.txt\r\n--bound--\r\n";
@@ -908,7 +1024,7 @@ mod tests {
         )
         .into_bytes();
         req.extend_from_slice(body);
-        let restored = handle(&mut store, &req);
+        let restored = handle(&mut drive, &mut store, &req);
         let text = String::from_utf8_lossy(&restored);
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
         assert!(!text.contains("Bad request"), "{text}");

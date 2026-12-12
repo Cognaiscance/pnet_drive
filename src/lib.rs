@@ -11,6 +11,7 @@ pub mod node;
 pub mod page;
 pub mod store;
 pub mod sync;
+pub mod wire;
 
 pub const CLIENT_ALIAS: &str = "drive-client";
 pub const SERVER_ALIAS: &str = "drive-server";

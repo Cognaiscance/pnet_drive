@@ -47,7 +47,7 @@ Each step finishes on its own, on `develop`, with `cargo test` passing. Do not s
 
 ## Desired map
 
-The next model is a map of what the drive should be. A client sends one notice for a filesystem action and waits until the server has accepted it into the map. The server then runs a queue until the stored files match the map, and it asks for file bytes instead of receiving them unasked. The actions, the queue, and the tests are in [actions.md](actions.md) and `src/actions.rs`. The running client still reports snapshot diffs until that map is wired into the two programs.
+`drive-client` and `drive-server` follow this map. A client sends one notice and waits until the server accepts it. The server asks for file bytes instead of receiving them unasked. Notices, asks, and listings are version 2. The older snapshot diff remains in `src/sync.rs` for its tests. A listing does not add a folder. The client saves the last accepted snapshot at `~/.pnet/drive-client/aligned`. The actions and the queue are in [actions.md](actions.md) and `src/actions.rs`.
 
 ## Check
 

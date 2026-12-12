@@ -262,6 +262,24 @@ impl Drive {
         }
     }
 
+    /// Seed the map from a store that is already on disk.
+    ///
+    /// A restart must not treat that store as an empty drive. Each stored path
+    /// is present at generation 1. Trash stays in the store and out of the map.
+    pub fn from_store(store: &Store) -> Self {
+        let mut drive = Self::new();
+        for entry in store.entries() {
+            let node = match entry.kind {
+                store::Kind::Folder => Node::folder(1, entry.writer),
+                store::Kind::File { hash, size } => {
+                    file_node(1, entry.writer, hash, size, Body::Present)
+                }
+            };
+            drive.nodes.insert(entry.path.clone(), node);
+        }
+        drive
+    }
+
     pub fn get(&self, path: &str) -> Option<&Node> {
         self.nodes.get(path)
     }

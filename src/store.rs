@@ -340,6 +340,16 @@ impl Store {
         self.write_tree()
     }
 
+    /// Write bytes into the blob store without adding a tree entry.
+    ///
+    /// The page does this before the file notice, so the map already has the
+    /// hash and does not ask a device for those bytes.
+    pub fn keep_blob(&self, bytes: &[u8]) -> Result<[u8; 32], StoreError> {
+        let hash = sha256(bytes);
+        self.write_blob(&hash, bytes)?;
+        Ok(hash)
+    }
+
     pub fn read_blob(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
         let path = self.blob_path(hash);
         let bytes = fs::read(&path).ok()?;

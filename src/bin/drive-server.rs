@@ -1,18 +1,25 @@
 //! Registers as drive-server, opens the file store, and lists folders on the portal.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pnet_drive::node::{self, NodeClient};
 use pnet_drive::page;
-use pnet_drive::store::{self, Store};
-use pnet_drive::sync::{self, Inbox, Report};
+use pnet_drive::store::Store;
+use pnet_drive::sync;
+use pnet_drive::wire::Server;
 use pnet_drive::{
     DEFAULT_HTTP_PORT, DEFAULT_SERVER_PUSH, SERVER_ALIAS, WEB_SLUG, WEB_TITLE,
 };
+
+struct Held {
+    server: Server,
+    store: Store,
+}
 
 fn main() {
     pnet_drive::log_setup::init("drive-server");
@@ -53,8 +60,11 @@ fn main() {
     };
 
     let dir = node::data_dir();
-    let store = match Store::open(&dir) {
-        Ok(store) => Arc::new(Mutex::new(store)),
+    let held = match Store::open(&dir) {
+        Ok(store) => {
+            let server = Server::open(&store);
+            Arc::new(Mutex::new(Held { server, store }))
+        }
         Err(err) => {
             log::error!("[drive-server] store {}: {err}", dir.display());
             std::process::exit(1);
@@ -70,10 +80,10 @@ fn main() {
         }
     };
     listener.set_nonblocking(true).ok();
-    let page_store = Arc::clone(&store);
-    thread::spawn(move || http_loop(listener, page_store));
-    let push_store = Arc::clone(&store);
-    thread::spawn(move || push_loop(push, push_store, node, token));
+    let page_held = Arc::clone(&held);
+    thread::spawn(move || http_loop(listener, page_held));
+    let push_held = Arc::clone(&held);
+    thread::spawn(move || push_loop(push, push_held, node, token));
 
     for attempt in 1..=5 {
         match portal_register(&portal, http_port) {
@@ -96,125 +106,106 @@ fn main() {
     }
 }
 
+struct OutQueue {
+    app: [u8; 16],
+    packets: VecDeque<Vec<u8>>,
+}
+
 fn push_loop(
     socket: std::net::UdpSocket,
-    store: Arc<Mutex<Store>>,
-    node: pnet_drive::node::NodeClient,
+    held: Arc<Mutex<Held>>,
+    node: NodeClient,
     token: [u8; 16],
 ) {
-    let mut inbox = Inbox::new();
+    let mut queues: HashMap<[u8; 16], OutQueue> = HashMap::new();
+    let mut order: VecDeque<[u8; 16]> = VecDeque::new();
     let mut buf = [0u8; 8192];
-    let mut outbound: Option<Outbound> = None;
     loop {
         match socket.recv(&mut buf) {
             Ok(n) => {
                 if let Some(push) = node::parse_push(&buf[..n]) {
-                    let reply = {
-                        let mut guard = store.lock().unwrap_or_else(|err| err.into_inner());
-                        inbox.apply(&mut guard, &push.payload, store::now_ms())
-                    };
-                    match reply {
-                        Ok(changes) => {
-                            let stored = inbox.take_stored();
-                            if !stored.is_empty() {
-                                send_stored(&node, &token, &push.sender_app, &stored);
+                    if let Some(device) = client_device(&node, &token, &push.sender_app) {
+                        let replies = {
+                            let mut guard = held.lock().unwrap_or_else(|err| err.into_inner());
+                            let Held { server, store } = &mut *guard;
+                            server.handle(store, device, &push.payload)
+                        };
+                        if !replies.is_empty() {
+                            let queue = queues.entry(device).or_insert_with(|| OutQueue {
+                                app: push.sender_app,
+                                packets: VecDeque::new(),
+                            });
+                            let idle = queue.packets.is_empty();
+                            queue.app = push.sender_app;
+                            queue.packets.extend(replies);
+                            if idle {
+                                order.push_back(device);
                             }
-                            offer_download(&mut outbound, push.sender_app, changes);
                         }
-                        Err(err) => log::error!("[drive-server] report: {err}"),
                     }
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut => {}
             Err(err) => {
                 log::error!("[drive-server] push: {err}");
                 thread::sleep(Duration::from_millis(200));
             }
         }
-        send_outbound(&node, &token, &mut outbound);
+        send_outbox(&node, &token, &mut queues, &mut order);
     }
 }
 
-struct Outbound {
-    app_id: [u8; 16],
-    report: Report,
-    next_tick: Instant,
-}
-
-fn offer_download(outbound: &mut Option<Outbound>, app_id: [u8; 16], changes: Vec<sync::Change>) {
-    if outbound.as_ref().is_some_and(|item| !item.report.is_done()) {
-        return;
-    }
-    let mut report = None;
-    Report::offer(&mut report, changes);
-    let Some(report) = report else {
-        return;
-    };
-    *outbound = Some(Outbound {
-        app_id,
-        report,
-        next_tick: Instant::now(),
-    });
-}
-
-fn send_outbound(node: &NodeClient, token: &[u8; 16], outbound: &mut Option<Outbound>) {
-    if outbound.as_ref().is_some_and(|item| item.report.is_done()) {
-        *outbound = None;
-        return;
-    }
-    let due = outbound
-        .as_ref()
-        .is_some_and(|item| Instant::now() >= item.next_tick);
-    if !due {
-        return;
-    }
-    let app_id = outbound.as_ref().unwrap().app_id;
-    let Some(device) = client_device(node, token, &app_id) else {
-        if let Some(current) = outbound.as_mut() {
-            current.next_tick = Instant::now() + Duration::from_secs(1);
-        }
-        return;
-    };
-    let done = {
-        let Some(current) = outbound.as_mut() else {
-            return;
+fn send_outbox(
+    node: &NodeClient,
+    token: &[u8; 16],
+    queues: &mut HashMap<[u8; 16], OutQueue>,
+    order: &mut VecDeque<[u8; 16]>,
+) {
+    let mut sent = 0;
+    while sent < sync::SENDS_PER_TICK {
+        let Some(device) = order.pop_front() else {
+            break;
         };
-        let mut sent = 0;
-        while sent < sync::SENDS_PER_TICK {
-            let Some(packet) = current.report.current().map(|item| item.to_vec()) else {
-                break;
+        let (app, packet) = {
+            let Some(queue) = queues.get_mut(&device) else {
+                continue;
             };
-            match node.send(token, &device, &app_id, &packet) {
-                Ok(()) => {
-                    if let Some(done) = current.report.accepted() {
-                        if done.delete {
-                            log::info!("[drive-server] sent delete {}", done.path);
-                        } else {
-                            log::info!("[drive-server] sent {}", done.path);
-                        }
-                    }
-                    sent += 1;
-                }
-                Err(err) if err.is_rate_limited() => {
-                    log::warn!(
-                        "[drive-server] local node rate limit; the rest waits for the next tick"
-                    );
-                    break;
-                }
-                Err(err) => {
-                    log::error!("[drive-server] send file: {err}");
-                    break;
+            let Some(packet) = queue.packets.pop_front() else {
+                continue;
+            };
+            (queue.app, packet)
+        };
+        match node.send(token, &device, &app, &packet) {
+            Ok(()) => {
+                sent += 1;
+                if queues
+                    .get(&device)
+                    .is_some_and(|queue| !queue.packets.is_empty())
+                {
+                    order.push_back(device);
                 }
             }
+            Err(err) if err.is_rate_limited() => {
+                if let Some(queue) = queues.get_mut(&device) {
+                    queue.packets.push_front(packet);
+                }
+                order.push_front(device);
+                log::warn!(
+                    "[drive-server] local node rate limit; the rest waits for the next tick"
+                );
+                break;
+            }
+            Err(err) => {
+                if let Some(queue) = queues.get_mut(&device) {
+                    queue.packets.push_front(packet);
+                }
+                order.push_front(device);
+                log::error!("[drive-server] send: {err}");
+                break;
+            }
         }
-        let done = current.report.is_done();
-        if !done {
-            current.next_tick = Instant::now() + Duration::from_secs(1);
-        }
-        done
-    };
-    if done {
-        *outbound = None;
     }
 }
 
@@ -226,7 +217,7 @@ fn client_device(node: &NodeClient, token: &[u8; 16], app_id: &[u8; 16]) -> Opti
         Ok(dir) => {
             let device = pnet_drive::directory::client_device(&dir, app_id);
             if device.is_none() {
-                log::error!("[drive-server] the report did not come from an approved drive client");
+                log::error!("[drive-server] the packet did not come from an approved drive client");
             }
             device
         }
@@ -237,32 +228,13 @@ fn client_device(node: &NodeClient, token: &[u8; 16], app_id: &[u8; 16]) -> Opti
     }
 }
 
-fn send_stored(
-    node: &pnet_drive::node::NodeClient,
-    token: &[u8; 16],
-    app_id: &[u8; 16],
-    stored: &[(String, [u8; 32])],
-) {
-    let Some(device) = client_device(node, token, app_id) else {
-        return;
-    };
-    for (path, hash) in stored {
-        let packet = pnet_drive::sync::stored_packet(path, hash);
-        if let Err(err) = node.send(token, &device, app_id, &packet) {
-            log::error!("[drive-server] confirm: {err}");
-            continue;
-        }
-        log::info!("[drive-server] stored {path}");
-    }
-}
-
-fn http_loop(listener: TcpListener, store: Arc<Mutex<Store>>) {
+fn http_loop(listener: TcpListener, held: Arc<Mutex<Held>>) {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
-                let store = Arc::clone(&store);
+                let held = Arc::clone(&held);
                 thread::spawn(move || {
-                    if let Err(err) = serve_http(stream, &store) {
+                    if let Err(err) = serve_http(stream, &held) {
                         log::error!("[drive-server] http: {err}");
                     }
                 });
@@ -278,7 +250,7 @@ fn http_loop(listener: TcpListener, store: Arc<Mutex<Store>>) {
     }
 }
 
-fn serve_http(mut stream: TcpStream, store: &Mutex<Store>) -> Result<(), String> {
+fn serve_http(mut stream: TcpStream, held: &Mutex<Held>) -> Result<(), String> {
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .ok();
@@ -286,10 +258,11 @@ fn serve_http(mut stream: TcpStream, store: &Mutex<Store>) -> Result<(), String>
     if raw.is_empty() {
         return Ok(());
     }
-    let response = page::handle(
-        &mut store.lock().unwrap_or_else(|err| err.into_inner()),
-        &raw,
-    );
+    let response = {
+        let mut guard = held.lock().unwrap_or_else(|err| err.into_inner());
+        let Held { server, store } = &mut *guard;
+        page::handle(server.drive_mut(), store, &raw)
+    };
     stream.write_all(&response).map_err(|err| err.to_string())
 }
 

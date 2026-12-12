@@ -6,7 +6,7 @@ A client sends one notice for one thing that happened in its folder. It sends th
 
 File bytes move only when the server asks the machine that has them. A hash the server already stores is not asked for again. Each path has a generation. A change, a delete, and a move name the generation the client last saw. A stale generation is rejected and the map stays as it is.
 
-The running `drive-client` still reports snapshot diffs. This file, and `src/actions.rs`, are the map and the queue. They are not wired into the two programs yet.
+`drive-client` and `drive-server` use this map. The client sends one notice and retries it until the server accepts it. On startup it applies the server's answer before it watches. The first time a client runs, with no saved snapshot, it adopts the server's tree and does not upload the disk. After that it saves the accepted snapshot, and a later difference — including a delete while the program was stopped — is one notice.
 
 ## File added
 
