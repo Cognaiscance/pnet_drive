@@ -1,20 +1,78 @@
 //! The folder page served on loopback and mounted at `/apps/drive/`.
 //!
+//! The page lists the map. A file that is still being fetched is marked
+//! loading and is not a download. The page refreshes when the map changes.
 //! Links are relative so they stay under `/apps/drive/` inside the portal frame.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::actions::{Decision, Drive, Kind as MapKind, Notice, Reject};
+use crate::actions::{Body, Decision, Drive, Kind as MapKind, Notice, Reject};
 use crate::store::{self, Entry, Kind, Store, StoreError, TrashItem};
 
 const WEB_WRITER: [u8; 16] = [0u8; 16];
 
 pub fn render(entries: &[Entry], note: Option<&str>) -> String {
-    document("Drive", &drive_inner(entries, note))
+    document("Drive", &drive_inner(&rows_from_entries(entries), note, 0))
 }
 
-fn drive_inner(entries: &[Entry], note: Option<&str>) -> String {
-    let mut body = String::from(
+struct Row {
+    path: String,
+    kind: RowKind,
+}
+
+enum RowKind {
+    Folder,
+    File { size: u64, waiting: bool },
+}
+
+impl Row {
+    fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+}
+
+fn rows_from_entries(entries: &[Entry]) -> Vec<Row> {
+    entries
+        .iter()
+        .map(|entry| {
+            let kind = match entry.kind {
+                Kind::Folder => RowKind::Folder,
+                Kind::File { size, .. } => RowKind::File {
+                    size,
+                    waiting: false,
+                },
+            };
+            Row {
+                path: entry.path.clone(),
+                kind,
+            }
+        })
+        .collect()
+}
+
+fn rows_from_drive(drive: &Drive) -> Vec<Row> {
+    drive
+        .nodes()
+        .iter()
+        .map(|(path, node)| {
+            let kind = match node.kind {
+                MapKind::Folder => RowKind::Folder,
+                MapKind::File { size, body, .. } => RowKind::File {
+                    size,
+                    waiting: body == Body::Wanted,
+                },
+            };
+            Row {
+                path: path.clone(),
+                kind,
+            }
+        })
+        .collect()
+}
+
+fn drive_inner(entries: &[Row], note: Option<&str>, rev: u64) -> String {
+    let mut body = format!("<div id=\"drive\" data-rev=\"{rev}\">\n");
+    body.push_str(
         "<header class=\"top\">\n<h1><a class=\"nav\" href=\"?raw=1\">Drive</a></h1>\n\
          <a class=\"nav\" href=\"?raw=1&amp;trash=1\">Trash</a>\n</header>\n",
     );
@@ -30,7 +88,7 @@ fn drive_inner(entries: &[Entry], note: Option<&str>) -> String {
     } else {
         render_tree(&mut body, entries, "");
     }
-    body.push_str("</section>\n");
+    body.push_str("</section>\n</div>\n");
     body
 }
 
@@ -100,20 +158,20 @@ pub fn folder_query(request_line: &str) -> Result<Option<String>, ()> {
 
 const CONFIRM: &str = "onclick=\"event.stopPropagation(); return confirm('Are you sure?');\"";
 
-fn render_tree(body: &mut String, entries: &[Entry], parent: &str) {
-    let mut children: Vec<&Entry> = entries
+fn render_tree(body: &mut String, entries: &[Row], parent: &str) {
+    let mut children: Vec<&Row> = entries
         .iter()
         .filter(|entry| is_child(parent, &entry.path))
         .collect();
     children.sort_by(|a, b| {
-        let af = matches!(a.kind, Kind::Folder);
-        let bf = matches!(b.kind, Kind::Folder);
+        let af = matches!(a.kind, RowKind::Folder);
+        let bf = matches!(b.kind, RowKind::Folder);
         bf.cmp(&af).then_with(|| a.name().cmp(b.name()))
     });
     body.push_str("<ul class=\"tree\">\n");
     for entry in children {
         match entry.kind {
-            Kind::Folder => {
+            RowKind::Folder => {
                 body.push_str("<li><details data-path=\"");
                 body.push_str(&esc(&entry.path));
                 body.push_str("\"><summary><span class=\"twist\"></span><span class=\"name\">");
@@ -122,19 +180,32 @@ fn render_tree(body: &mut String, entries: &[Entry], parent: &str) {
                 delete_form(body, &entry.path);
                 body.push_str("</summary>\n");
                 body.push_str(&forms(&entry.path));
-                if !entries.iter().any(|other| is_child(&entry.path, &other.path)) {
+                if !entries
+                    .iter()
+                    .any(|other| is_child(&entry.path, &other.path))
+                {
                     body.push_str("<p class=\"empty\">This folder is empty.</p>\n");
                 } else {
                     render_tree(body, entries, &entry.path);
                 }
                 body.push_str("</details></li>\n");
             }
-            Kind::File { size, .. } => {
-                body.push_str("<li class=\"file\"><a href=\"file?raw=1&amp;path=");
-                body.push_str(&url_enc(&entry.path));
-                body.push_str("\">");
-                body.push_str(&esc(entry.name()));
-                body.push_str("</a><span class=\"size\">");
+            RowKind::File { size, waiting } => {
+                body.push_str("<li class=\"file\">");
+                if waiting {
+                    body.push_str("<span class=\"name\">");
+                    body.push_str(&esc(entry.name()));
+                    body.push_str(
+                        "</span><span class=\"wait\" role=\"status\"><span class=\"spin\"></span>Loading</span>",
+                    );
+                } else {
+                    body.push_str("<a href=\"file?raw=1&amp;path=");
+                    body.push_str(&url_enc(&entry.path));
+                    body.push_str("\">");
+                    body.push_str(&esc(entry.name()));
+                    body.push_str("</a>");
+                }
+                body.push_str("<span class=\"size\">");
                 body.push_str(&format_size(size));
                 body.push_str("</span>");
                 delete_form(body, &entry.path);
@@ -265,9 +336,22 @@ const PAGE_BEHAVIOR: &str = r##"<script>
       if (el) el.open = true;
     });
   }
+  var view = location.search.indexOf("trash=1") >= 0 ? "?raw=1&trash=1" : "?raw=1";
+  var shown = "";
+  var busy = false;
+  function focused() {
+    var active = document.activeElement;
+    return !!(active && active.form);
+  }
+  function remember(html) {
+    if (html.indexOf('id="trash"') >= 0) view = "?raw=1&trash=1";
+    else if (html.indexOf('id="drive"') >= 0) view = "?raw=1";
+  }
   function paint(html, paths) {
     var main = document.querySelector("main");
     if (!main) return;
+    remember(html);
+    shown = html;
     main.innerHTML = html;
     reopen(paths);
   }
@@ -276,12 +360,15 @@ const PAGE_BEHAVIOR: &str = r##"<script>
     if (!link) return;
     ev.preventDefault();
     var url = link.getAttribute("href") || "?raw=1";
+    view = url;
+    busy = true;
     var join = url.indexOf("?") >= 0 ? "&" : "?";
     fetch(url + join + "partial=1").then(function (res) {
       return res.text();
     }).then(function (html) {
+      busy = false;
       paint(html, []);
-    });
+    }).catch(function () { busy = false; });
   });
   document.addEventListener("submit", function (ev) {
     var form = ev.target;
@@ -291,13 +378,25 @@ const PAGE_BEHAVIOR: &str = r##"<script>
     var folder = form.querySelector('input[name="folder"]');
     if (folder && folder.value) paths.push(folder.value);
     var action = form.getAttribute("action") || "?raw=1";
+    busy = true;
     var join = action.indexOf("?") >= 0 ? "&" : "?";
     fetch(action + join + "partial=1", { method: "POST", body: new FormData(form) }).then(function (res) {
       return res.text();
     }).then(function (html) {
+      busy = false;
       paint(html, paths);
-    });
+    }).catch(function () { busy = false; });
   });
+  setInterval(function () {
+    if (busy || focused()) return;
+    var join = view.indexOf("?") >= 0 ? "&" : "?";
+    fetch(view + join + "partial=1").then(function (res) {
+      return res.text();
+    }).then(function (html) {
+      if (busy || focused() || html === shown) return;
+      paint(html, openPaths());
+    }).catch(function () {});
+  }, 2000);
 })();
 </script>
 "##;
@@ -384,9 +483,22 @@ summary::-webkit-details-marker { display: none; }
 .twist { width: 0.8rem; color: var(--muted); }
 .twist::before { content: "▸"; }
 details[open] > summary .twist::before { content: "▾"; }
-.name, .file a { flex: 1; }
+.name, .file a { flex: 1; min-width: 0; }
 .size { color: var(--muted); font-variant-numeric: tabular-nums; }
 summary form, .file form { margin-left: auto; }
+.wait {
+  display: inline-flex; align-items: center; gap: 0.35rem;
+  color: var(--gold); white-space: nowrap;
+}
+.spin {
+  width: 0.7rem; height: 0.7rem; border-radius: 50%;
+  border: 2px solid var(--line-strong); border-top-color: var(--gold);
+  animation: drive-spin 0.8s linear infinite;
+}
+@keyframes drive-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .spin { animation: none; }
+}
 "#;
 
 pub fn handle(drive: &mut Drive, store: &mut Store, raw: &[u8]) -> Vec<u8> {
@@ -395,11 +507,24 @@ pub fn handle(drive: &mut Drive, store: &mut Store, raw: &[u8]) -> Vec<u8> {
         return http_response(400, "Bad Request", "<p>Bad request.</p>");
     };
     match req {
-        Req::List { folder } => list_page(store, &folder, None, partial),
-        Req::Download { path } => match store.read_file(&path) {
-            Ok(bytes) => file_response(&path, &bytes),
-            Err(_) => list_page(store, "", Some("That file is not in the drive."), false),
-        },
+        Req::List { folder } => list_page(drive, &folder, None, partial),
+        Req::Download { path } => {
+            let waiting = matches!(
+                drive.get(&path).map(|node| &node.kind),
+                Some(MapKind::File {
+                    body: Body::Wanted,
+                    ..
+                })
+            );
+            if waiting {
+                list_page(drive, "", Some("That file is still loading."), false)
+            } else {
+                match store.read_file(&path) {
+                    Ok(bytes) => file_response(&path, &bytes),
+                    Err(_) => list_page(drive, "", Some("That file is not in the drive."), false),
+                }
+            }
+        }
         Req::Mkdir { folder, name } => {
             let back = folder.clone();
             let made = child_path(&folder, &name).and_then(|path| {
@@ -414,29 +539,33 @@ pub fn handle(drive: &mut Drive, store: &mut Store, raw: &[u8]) -> Vec<u8> {
                 )
             });
             match made {
-                Ok(()) if partial => list_page(store, &back, None, true),
+                Ok(()) if partial => list_page(drive, &back, None, true),
                 Ok(()) => redirect(&back),
-                Err(err) => list_page(store, &back, Some(&err.to_string()), partial),
+                Err(err) => list_page(drive, &back, Some(&err.to_string()), partial),
             }
         }
-        Req::Upload { folder, name, bytes } => {
+        Req::Upload {
+            folder,
+            name,
+            bytes,
+        } => {
             let back = folder.clone();
             match upload_notice(drive, store, &folder, &name, &bytes) {
-                Ok(()) if partial => list_page(store, &back, None, true),
+                Ok(()) if partial => list_page(drive, &back, None, true),
                 Ok(()) => redirect(&back),
-                Err(err) => list_page(store, &back, Some(&err.to_string()), partial),
+                Err(err) => list_page(drive, &back, Some(&err.to_string()), partial),
             }
         }
         Req::Delete { path } => {
             let _ = store.sweep(store::now_ms());
             let back = parent_folder(&path);
             match delete_notice(drive, store, &path) {
-                Ok(()) if partial => list_page(store, &back, None, true),
+                Ok(()) if partial => list_page(drive, &back, None, true),
                 Ok(()) => redirect(&back),
-                Err(err) => list_page(store, &back, Some(&err.to_string()), partial),
+                Err(err) => list_page(drive, &back, Some(&err.to_string()), partial),
             }
         }
-        Req::Trash => trash_page(store, None, partial),
+        Req::Trash => trash_page(drive, store, None, partial),
         Req::Restore { path } => {
             let _ = store.sweep(store::now_ms());
             match submit_notice(
@@ -447,9 +576,9 @@ pub fn handle(drive: &mut Drive, store: &mut Store, raw: &[u8]) -> Vec<u8> {
                     path,
                 },
             ) {
-                Ok(()) if partial => trash_page(store, None, true),
+                Ok(()) if partial => trash_page(drive, store, None, true),
                 Ok(()) => redirect_trash(),
-                Err(err) => trash_page(store, Some(&err.to_string()), partial),
+                Err(err) => trash_page(drive, store, Some(&err.to_string()), partial),
             }
         }
     }
@@ -470,7 +599,10 @@ fn upload_notice(
     let path = child_path(folder, name)?;
     let hash = store.keep_blob(bytes)?;
     let size = bytes.len() as u64;
-    let notice = match drive.get(&path).map(|node| (node.gen, matches!(node.kind, MapKind::Folder))) {
+    let notice = match drive
+        .get(&path)
+        .map(|node| (node.gen, matches!(node.kind, MapKind::Folder)))
+    {
         Some((_, true)) => return Err(StoreError::IsAFolder),
         Some((base, false)) => Notice::FileChanged {
             id: page_notice_id(),
@@ -531,9 +663,9 @@ fn reject_error(reason: Reject) -> StoreError {
         Reject::Stale => StoreError::Io(std::io::Error::other("that file changed")),
         Reject::Hash => StoreError::Io(std::io::Error::other("the file hash does not match")),
         Reject::TooBig => StoreError::Io(std::io::Error::other("upload is larger than 32 MiB")),
-        Reject::IntoSelf => StoreError::Io(std::io::Error::other(
-            "a folder cannot move into itself",
-        )),
+        Reject::IntoSelf => {
+            StoreError::Io(std::io::Error::other("a folder cannot move into itself"))
+        }
     }
 }
 
@@ -558,8 +690,8 @@ fn wants_partial(raw: &[u8]) -> bool {
     query.split('&').any(|part| part == "partial=1")
 }
 
-fn trash_page(store: &Store, note: Option<&str>, partial: bool) -> Vec<u8> {
-    let inner = trash_inner(store.trash(), note);
+fn trash_page(drive: &Drive, store: &Store, note: Option<&str>, partial: bool) -> Vec<u8> {
+    let inner = trash_inner(store.trash(), note, drive.rev());
     let html = if partial {
         inner
     } else {
@@ -568,8 +700,9 @@ fn trash_page(store: &Store, note: Option<&str>, partial: bool) -> Vec<u8> {
     http_response(200, "OK", &html)
 }
 
-fn trash_inner(items: &[TrashItem], note: Option<&str>) -> String {
-    let mut body = String::from(
+fn trash_inner(items: &[TrashItem], note: Option<&str>, rev: u64) -> String {
+    let mut body = format!("<div id=\"trash\" data-rev=\"{rev}\">\n");
+    body.push_str(
         "<header class=\"top\">\n<h1>Trash</h1>\n\
          <a class=\"nav\" href=\"?raw=1\">Drive</a>\n</header>\n\
          <p class=\"note\">Deleted files stay here for 2 days.</p>\n",
@@ -593,7 +726,7 @@ fn trash_inner(items: &[TrashItem], note: Option<&str>) -> String {
         }
         body.push_str("</tbody></table>\n");
     }
-    body.push_str("</section>\n");
+    body.push_str("</section>\n</div>\n");
     body
 }
 
@@ -601,9 +734,13 @@ fn redirect_trash() -> Vec<u8> {
     b"HTTP/1.1 303 See Other\r\nLocation: ?raw=1&trash=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
 }
 
-fn list_page(store: &Store, _folder: &str, note: Option<&str>, partial: bool) -> Vec<u8> {
-    let inner = drive_inner(store.entries(), note);
-    let html = if partial { inner } else { document("Drive", &inner) };
+fn list_page(drive: &Drive, _folder: &str, note: Option<&str>, partial: bool) -> Vec<u8> {
+    let inner = drive_inner(&rows_from_drive(drive), note, drive.rev());
+    let html = if partial {
+        inner
+    } else {
+        document("Drive", &inner)
+    };
     http_response(200, "OK", &html)
 }
 
@@ -639,13 +776,28 @@ fn file_response(path: &str, bytes: &[u8]) -> Vec<u8> {
 }
 
 enum Req {
-    List { folder: String },
+    List {
+        folder: String,
+    },
     Trash,
-    Download { path: String },
-    Mkdir { folder: String, name: String },
-    Upload { folder: String, name: String, bytes: Vec<u8> },
-    Delete { path: String },
-    Restore { path: String },
+    Download {
+        path: String,
+    },
+    Mkdir {
+        folder: String,
+        name: String,
+    },
+    Upload {
+        folder: String,
+        name: String,
+        bytes: Vec<u8>,
+    },
+    Delete {
+        path: String,
+    },
+    Restore {
+        path: String,
+    },
 }
 
 fn parse_request(raw: &[u8]) -> Option<Req> {
@@ -753,7 +905,10 @@ fn parse_multipart(body: &[u8], boundary: &str) -> Option<Vec<Field>> {
     let mut fields = Vec::new();
     let mut pos = 0;
     while pos < body.len() {
-        let start = body[pos..].windows(mark.len()).position(|w| w == mark.as_slice())? + pos;
+        let start = body[pos..]
+            .windows(mark.len())
+            .position(|w| w == mark.as_slice())?
+            + pos;
         pos = start + mark.len();
         if body.get(pos..pos + 2) == Some(b"--") {
             break;
@@ -764,7 +919,10 @@ fn parse_multipart(body: &[u8], boundary: &str) -> Option<Vec<Field>> {
         let head_end = body[pos..].windows(4).position(|w| w == b"\r\n\r\n")? + pos;
         let head = std::str::from_utf8(&body[pos..head_end]).ok()?;
         pos = head_end + 4;
-        let next = body[pos..].windows(mark.len()).position(|w| w == mark.as_slice())? + pos;
+        let next = body[pos..]
+            .windows(mark.len())
+            .position(|w| w == mark.as_slice())?
+            + pos;
         let mut end = next;
         if end >= 2 && body[end - 2..end] == *b"\r\n" {
             end -= 2;
@@ -782,7 +940,8 @@ fn parse_multipart(body: &[u8], boundary: &str) -> Option<Vec<Field>> {
 
 fn disposition(head: &str) -> Option<(String, Option<String>)> {
     let line = head.lines().find(|line| {
-        line.to_ascii_lowercase().starts_with("content-disposition:")
+        line.to_ascii_lowercase()
+            .starts_with("content-disposition:")
     })?;
     let mut name = None;
     let mut filename = None;
@@ -840,7 +999,9 @@ fn child_path(folder: &str, name: &str) -> Result<String, StoreError> {
 }
 
 fn parent_folder(path: &str) -> String {
-    path.rsplit_once('/').map(|(parent, _)| parent.to_string()).unwrap_or_default()
+    path.rsplit_once('/')
+        .map(|(parent, _)| parent.to_string())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -870,6 +1031,10 @@ mod tests {
     fn empty_folder_is_not_an_error() {
         let html = render(&[], None);
         assert!(html.contains("This folder is empty."));
+        assert!(html.contains("id=\"drive\""));
+        assert!(html.contains("data-rev=\"0\""));
+        assert!(html.contains("setInterval"));
+        assert!(html.contains("html === shown"));
         assert!(html.contains("pnet-theme"));
         assert!(html.contains("data-theme=\"dark\""));
         assert!(html.contains("html[data-theme=\"light\"]"));
@@ -893,7 +1058,9 @@ mod tests {
         assert!(html.contains("<details "));
         assert!(html.contains("Are you sure?"));
         let folder_at = html.find("value=\"notes/2026\"").unwrap();
-        let file_at = html.find("href=\"file?raw=1&amp;path=notes%2Fa.txt\"").unwrap();
+        let file_at = html
+            .find("href=\"file?raw=1&amp;path=notes%2Fa.txt\"")
+            .unwrap();
         let root_at = html.find("value=\"notes\"").unwrap();
         assert!(root_at < folder_at && folder_at < file_at);
         assert!(html.contains("href=\"?raw=1&amp;trash=1\""));
@@ -940,12 +1107,16 @@ mod tests {
             &mut store,
             b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 31\r\n\r\naction=mkdir&folder=&name=notes",
         );
-        assert!(std::str::from_utf8(&mkdir).unwrap().starts_with("HTTP/1.1 303"));
+        assert!(std::str::from_utf8(&mkdir)
+            .unwrap()
+            .starts_with("HTTP/1.1 303"));
 
         let body = b"hello drive";
         let upload = upload_request("notes", "a.txt", body);
         let uploaded = handle(&mut drive, &mut store, &upload);
-        assert!(std::str::from_utf8(&uploaded).unwrap().starts_with("HTTP/1.1 303"));
+        assert!(std::str::from_utf8(&uploaded)
+            .unwrap()
+            .starts_with("HTTP/1.1 303"));
 
         let downloaded = handle(
             &mut drive,
@@ -961,7 +1132,9 @@ mod tests {
             &mut store,
             b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 32\r\n\r\naction=delete&path=notes%2Fa.txt",
         );
-        assert!(std::str::from_utf8(&removed).unwrap().contains("Location: ?raw=1&path=notes"));
+        assert!(std::str::from_utf8(&removed)
+            .unwrap()
+            .contains("Location: ?raw=1&path=notes"));
         assert!(store.get("notes/a.txt").unwrap().is_none());
         assert!(drive.get("notes/a.txt").is_none());
         assert_eq!(store.trash()[0].path, "notes/a.txt");
@@ -976,7 +1149,9 @@ mod tests {
             &mut store,
             b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 33\r\n\r\naction=restore&path=notes%2Fa.txt",
         );
-        assert!(std::str::from_utf8(&restored).unwrap().contains("Location: ?raw=1&trash=1"));
+        assert!(std::str::from_utf8(&restored)
+            .unwrap()
+            .contains("Location: ?raw=1&trash=1"));
         assert_eq!(store.read_file("notes/a.txt").unwrap(), body);
         assert!(drive.get("notes/a.txt").is_some());
         assert!(store.trash().is_empty());
@@ -985,10 +1160,7 @@ mod tests {
 
     #[test]
     fn a_partial_change_returns_the_list_without_a_new_document() {
-        let dir = std::env::temp_dir().join(format!(
-            "pnet-drive-partial-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("pnet-drive-partial-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = Store::open(&dir).unwrap();
         let mut drive = Drive::new();
@@ -1001,9 +1173,14 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200"));
         assert!(text.contains("folder1"));
         assert!(!text.contains("<!DOCTYPE"));
-        let trash = handle(&mut drive, &mut store, b"GET /?raw=1&trash=1&partial=1 HTTP/1.1\r\n\r\n");
+        let trash = handle(
+            &mut drive,
+            &mut store,
+            b"GET /?raw=1&trash=1&partial=1 HTTP/1.1\r\n\r\n",
+        );
         let trash = String::from_utf8_lossy(&trash);
         assert!(trash.contains("<h1>Trash</h1>"));
+        assert!(trash.contains("id=\"trash\""));
         assert!(trash.contains("href=\"?raw=1\">Drive"));
         assert!(!trash.contains("<!DOCTYPE"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1032,12 +1209,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_file_still_being_fetched_shows_loading_until_the_bytes_arrive() {
+        let dir = std::env::temp_dir().join(format!("pnet-drive-loading-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open(&dir).unwrap();
+        let mut drive = Drive::new();
+        let bytes = b"wait";
+        let hash = {
+            use sha2::{Digest, Sha256};
+            let hashed = Sha256::digest(bytes);
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&hashed);
+            hash
+        };
+        assert!(matches!(
+            drive
+                .submit(
+                    &mut store,
+                    Notice::FileAdded {
+                        id: 1,
+                        path: "a.txt".into(),
+                        size: bytes.len() as u64,
+                        hash,
+                        device: [1u8; 16],
+                    },
+                )
+                .unwrap(),
+            Decision::Applied { .. }
+        ));
+        let listed = String::from_utf8(handle(
+            &mut drive,
+            &mut store,
+            b"GET /?raw=1 HTTP/1.1\r\n\r\n",
+        ))
+        .unwrap();
+        assert!(listed.contains("a.txt"));
+        assert!(listed.contains("role=\"status\""));
+        assert!(listed.contains(">Loading</span>"));
+        assert!(listed.contains("value=\"a.txt\""));
+        assert!(listed.contains("data-rev=\"1\""));
+        assert!(!listed.contains("file?raw=1&amp;path=a.txt"));
+
+        let waiting = String::from_utf8(handle(
+            &mut drive,
+            &mut store,
+            b"GET /file?path=a.txt HTTP/1.1\r\n\r\n",
+        ))
+        .unwrap();
+        assert!(waiting.contains("That file is still loading."));
+        assert!(!waiting.contains("Content-Disposition"));
+
+        let uploaded = handle(
+            &mut drive,
+            &mut store,
+            &upload_request("", "b.txt", b"hello"),
+        );
+        assert!(std::str::from_utf8(&uploaded)
+            .unwrap()
+            .starts_with("HTTP/1.1 303"));
+        let both = String::from_utf8(handle(
+            &mut drive,
+            &mut store,
+            b"GET /?raw=1&partial=1 HTTP/1.1\r\n\r\n",
+        ))
+        .unwrap();
+        assert!(both.contains("file?raw=1&amp;path=b.txt"));
+        assert!(both.contains(">Loading</span>"));
+        assert!(both.contains("data-rev=\"2\""));
+        assert!(!both.contains("<!DOCTYPE"));
+
+        drive.supply(&mut store, [1u8; 16], "a.txt", bytes).unwrap();
+        let ready = String::from_utf8(handle(
+            &mut drive,
+            &mut store,
+            b"GET /?raw=1&partial=1 HTTP/1.1\r\n\r\n",
+        ))
+        .unwrap();
+        assert!(ready.contains("file?raw=1&amp;path=a.txt"));
+        assert!(!ready.contains(">Loading</span>"));
+        let downloaded = String::from_utf8(handle(
+            &mut drive,
+            &mut store,
+            b"GET /file?path=a.txt HTTP/1.1\r\n\r\n",
+        ))
+        .unwrap();
+        assert!(downloaded.contains("Content-Disposition"));
+        assert_eq!(
+            downloaded.split("\r\n\r\n").nth(1).unwrap().as_bytes(),
+            bytes
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn upload_request(folder: &str, name: &str, bytes: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
-        body.extend_from_slice(b"--bound\r\nContent-Disposition: form-data; name=\"action\"\r\n\r\nupload\r\n");
-        body.extend_from_slice(b"--bound\r\nContent-Disposition: form-data; name=\"folder\"\r\n\r\n");
+        body.extend_from_slice(
+            b"--bound\r\nContent-Disposition: form-data; name=\"action\"\r\n\r\nupload\r\n",
+        );
+        body.extend_from_slice(
+            b"--bound\r\nContent-Disposition: form-data; name=\"folder\"\r\n\r\n",
+        );
         body.extend_from_slice(folder.as_bytes());
-        body.extend_from_slice(b"\r\n--bound\r\nContent-Disposition: form-data; name=\"file\"; filename=\"");
+        body.extend_from_slice(
+            b"\r\n--bound\r\nContent-Disposition: form-data; name=\"file\"; filename=\"",
+        );
         body.extend_from_slice(name.as_bytes());
         body.extend_from_slice(b"\"\r\nContent-Type: application/octet-stream\r\n\r\n");
         body.extend_from_slice(bytes);

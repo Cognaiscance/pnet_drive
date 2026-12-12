@@ -47,7 +47,7 @@ Each step finishes on its own, on `develop`, with `cargo test` passing. Do not s
 
 ## Desired map
 
-`drive-client` and `drive-server` follow this map. A client sends one notice and waits until the server accepts it. The server asks for file bytes instead of receiving them unasked. Notices, asks, and listings are version 2. The older snapshot diff remains in `src/sync.rs` for its tests. A listing does not add a folder. The client saves the last accepted snapshot at `~/.pnet/drive-client/aligned`. The actions and the queue are in [actions.md](actions.md) and `src/actions.rs`.
+`drive-client` and `drive-server` follow this map. A client sends one notice and waits until the server accepts it. The server asks for file bytes instead of receiving them unasked. Notices, asks, and listings are version 2. The older snapshot diff remains in `src/sync.rs` for its tests. A listing does not add a folder. The client saves the last accepted snapshot at `~/.pnet/drive-client/aligned`. The page lists the map, including a file that is still being fetched, and refreshes when the map changes. If the asked device no longer has the file, it says so and the server drops that unfinished file or keeps the previous stored bytes. The actions and the queue are in [actions.md](actions.md) and `src/actions.rs`.
 
 ## Check
 

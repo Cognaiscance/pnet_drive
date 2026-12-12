@@ -2,7 +2,9 @@
 //!
 //! A client notice is one filesystem action. The server accepts it into the
 //! map or rejects it. Stored files then follow the map. File bytes are pulled
-//! only when this server asks the device that has them.
+//! only when this server asks the device that has them. If that device no
+//! longer has the file, the unfinished file leaves the map, or the previous
+//! stored bytes stay when the ask was for a change.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -284,6 +286,16 @@ impl Drive {
         self.nodes.get(path)
     }
 
+    /// Every path in the map, in path order. A wanted file is included.
+    pub fn nodes(&self) -> &BTreeMap<String, Node> {
+        &self.nodes
+    }
+
+    /// Revision of the latest accepted change. The page watches this.
+    pub fn rev(&self) -> u64 {
+        self.next_rev
+    }
+
     /// Steps taken by the latest `submit` or `supply`. A rejected notice and a
     /// replay of an accepted one leave this empty.
     pub fn steps(&self) -> &[Step] {
@@ -419,6 +431,65 @@ impl Drive {
             path: path.to_string(),
             hash: pull.hash,
         });
+        Ok(())
+    }
+
+    /// The device that was asked no longer has this file.
+    ///
+    /// A pull that does not match the device, path, size, and hash is left
+    /// alone, so a late answer for an older hash does not cancel a newer ask.
+    /// A file that was never stored leaves the map. A change whose new bytes
+    /// never arrived keeps the file already in the store, at the same
+    /// generation, so a following removal still matches and trashes those bytes.
+    pub fn unavailable(
+        &mut self,
+        store: &Store,
+        device: [u8; 16],
+        path: &str,
+        size: u64,
+        hash: [u8; 32],
+    ) -> Result<(), DriveError> {
+        self.steps.clear();
+        let Some(index) = self.pulls.iter().position(|pull| {
+            pull.path == path && pull.device == device && pull.size == size && pull.hash == hash
+        }) else {
+            return Ok(());
+        };
+        let stored = store.get(path).map_err(DriveError::store)?.cloned();
+        self.pulls.remove(index);
+        self.steps.push(Step::CancelAsk(path.to_string()));
+        let Some(node) = self.nodes.get(path).cloned() else {
+            self.revise(Vec::new());
+            return Ok(());
+        };
+        if !node.wants(&hash) {
+            self.revise(Vec::new());
+            return Ok(());
+        }
+        match stored.as_ref().map(|entry| &entry.kind) {
+            Some(store::Kind::File {
+                hash: stored_hash,
+                size: stored_size,
+            }) => {
+                let stored_hash = *stored_hash;
+                let stored_size = *stored_size;
+                self.nodes.insert(
+                    path.to_string(),
+                    file_node(
+                        node.gen,
+                        node.device,
+                        stored_hash,
+                        stored_size,
+                        Body::Present,
+                    ),
+                );
+                self.revise(vec![file_effect(path, stored_hash, stored_size)]);
+            }
+            _ => {
+                self.nodes.remove(path);
+                self.revise(vec![Effect::Delete(path.to_string())]);
+            }
+        }
         Ok(())
     }
 
@@ -917,13 +988,20 @@ impl Drive {
             .collect()
     }
 
-    fn ack(&mut self, notice: Notice, gen: u64, effects: Vec<Effect>) -> Decision {
+    fn revise(&mut self, effects: Vec<Effect>) {
         self.next_rev += 1;
         let rev = self.next_rev;
         if !effects.is_empty() {
             self.log.push(Op { rev, effects });
         }
-        let decision = Decision::Applied { rev, gen };
+    }
+
+    fn ack(&mut self, notice: Notice, gen: u64, effects: Vec<Effect>) -> Decision {
+        self.revise(effects);
+        let decision = Decision::Applied {
+            rev: self.next_rev,
+            gen,
+        };
         self.seen.insert(notice.id(), (notice, decision.clone()));
         decision
     }
@@ -1663,6 +1741,110 @@ mod tests {
         drive.supply(&mut store, DEV, "a.txt", b"two").unwrap();
         assert_eq!(store.read_file("a.txt").unwrap(), b"two");
         assert!(store.trash().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_drops_a_missing_file_and_keeps_bytes_a_change_did_not_replace() {
+        let (dir, mut store, mut drive) = open();
+        let missing = digest(b"gone");
+        accept(
+            &mut drive,
+            &mut store,
+            Notice::FileAdded {
+                id: 1,
+                path: "new.txt".into(),
+                size: 4,
+                hash: missing,
+                device: DEV,
+            },
+        );
+        let rev = drive.rev();
+        drive
+            .unavailable(&store, OTHER, "new.txt", 4, missing)
+            .unwrap();
+        assert_eq!(drive.rev(), rev);
+        assert_eq!(drive.pulls().len(), 1);
+        drive
+            .unavailable(&store, DEV, "new.txt", 4, digest(b"other"))
+            .unwrap();
+        assert_eq!(drive.rev(), rev);
+        assert!(drive.get("new.txt").is_some());
+        drive
+            .unavailable(&store, DEV, "new.txt", 4, missing)
+            .unwrap();
+        assert!(drive.get("new.txt").is_none());
+        assert!(drive.pulls().is_empty());
+        assert!(store.get("new.txt").unwrap().is_none());
+        assert_eq!(drive.since(rev), vec![Effect::Delete("new.txt".into())]);
+        let again = drive.rev();
+        drive
+            .unavailable(&store, DEV, "new.txt", 4, missing)
+            .unwrap();
+        assert_eq!(drive.rev(), again);
+
+        let old = digest(b"one");
+        let new = digest(b"two");
+        accept(
+            &mut drive,
+            &mut store,
+            Notice::FileAdded {
+                id: 2,
+                path: "a.txt".into(),
+                size: 3,
+                hash: old,
+                device: DEV,
+            },
+        );
+        drive.supply(&mut store, DEV, "a.txt", b"one").unwrap();
+        let (_, gen) = accept(
+            &mut drive,
+            &mut store,
+            Notice::FileChanged {
+                id: 3,
+                path: "a.txt".into(),
+                size: 3,
+                hash: new,
+                device: DEV,
+                base: 1,
+            },
+        );
+        assert_eq!(gen, 2);
+        let during = drive.rev();
+        drive.unavailable(&store, DEV, "a.txt", 3, old).unwrap();
+        assert_eq!(drive.rev(), during);
+        assert_eq!(drive.pulls().len(), 1);
+        assert!(matches!(
+            drive.get("a.txt").unwrap().kind,
+            Kind::File {
+                hash,
+                body: Body::Wanted,
+                ..
+            } if hash == new
+        ));
+        drive.unavailable(&store, DEV, "a.txt", 3, new).unwrap();
+        assert!(drive.pulls().is_empty());
+        assert_eq!(drive.get("a.txt").unwrap().gen, 2);
+        assert!(matches!(
+            drive.get("a.txt").unwrap().kind,
+            Kind::File {
+                hash,
+                size: 3,
+                body: Body::Present,
+            } if hash == old
+        ));
+        assert_eq!(store.read_file("a.txt").unwrap(), b"one");
+        accept(
+            &mut drive,
+            &mut store,
+            Notice::FileRemoved {
+                id: 4,
+                path: "a.txt".into(),
+                base: 2,
+            },
+        );
+        assert!(drive.get("a.txt").is_none());
+        assert_eq!(store.trash()[0].path, "a.txt");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

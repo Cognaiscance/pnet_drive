@@ -8,6 +8,8 @@ File bytes move only when the server asks the machine that has them. A hash the 
 
 `drive-client` and `drive-server` use this map. The client sends one notice and retries it until the server accepts it. On startup it applies the server's answer before it watches. The first time a client runs, with no saved snapshot, it adopts the server's tree and does not upload the disk. After that it saves the accepted snapshot, and a later difference — including a delete while the program was stopped — is one notice.
 
+The page lists the map. A file the server is still fetching is shown as loading and is not a download. The page refreshes on its own when the map changes, and an open folder stays open.
+
 ## File added
 
 The client created a file. The notice names the path, the size, the SHA-256, and the device that has the bytes.
@@ -15,6 +17,8 @@ The client created a file. The notice names the path, the size, the SHA-256, and
 The parent folder must already be in the map. The path must be free. The map records the file at generation 1.
 
 If the blob store already has that hash, or the file is empty, the server writes the path immediately and does not ask anyone. Otherwise it queues an ask to that device and leaves the path without bytes. A later delivery is stored only when the path, the device, the size, and the hash are the ones the server asked for. A wrong hash leaves the ask in the queue. Bytes that arrive after the path has left the map are not stored.
+
+If that device no longer has the file, it tells the server. The ask is cancelled. A file that was never stored leaves the map. A change whose new bytes never arrived keeps the previous stored file, at the generation of the change, so a following delete still matches and moves those bytes to trash. A file that is still on disk with a different hash stays asked for, and the client sends a change for the new hash.
 
 A repeat of the same notice does not ask twice and does not write a second file. A different notice that reuses the id is rejected. A file larger than 32 MiB is rejected. A second add of a path that is already a file is rejected; the client sends a change for that. An add onto a folder is rejected.
 

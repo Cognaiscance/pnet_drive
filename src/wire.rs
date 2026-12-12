@@ -3,7 +3,9 @@
 //! A client sends one notice and retries it until the server answers with a
 //! decision. The node accepting a datagram is not that answer. A listing tells
 //! the server what a disk currently has. It does not change the map. File bytes
-//! move only in answer to an ask or a want.
+//! move only in answer to an ask or a want. If the asked file is gone, the
+//! client says so. The server then drops that unfinished file, or keeps the
+//! previous stored bytes when the ask was for a change.
 //!
 //! The first time a client starts, and it has no saved snapshot, it adopts the
 //! server's tree. After that it saves the accepted snapshot and the next
@@ -18,9 +20,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::actions::{
-    Body, Decision, Drive, Effect, Item, Kind, Notice, Pull, Reject, SupplyFail,
-};
+use crate::actions::{Body, Decision, Drive, Effect, Item, Kind, Notice, Pull, Reject, SupplyFail};
 use crate::node;
 use crate::store::{self, Store};
 
@@ -40,6 +40,7 @@ const T_WANT: u8 = 7;
 const T_GIVE: u8 = 8;
 const T_GEN: u8 = 9;
 const T_DONE: u8 = 10;
+const T_MISS: u8 = 11;
 
 const N_FILE_ADDED: u8 = 1;
 const N_FILE_CHANGED: u8 = 2;
@@ -91,12 +92,7 @@ impl Server {
     /// Reply packets for `device`. `device` is the authenticated sender.
     /// A notice's own device field is replaced with it, so a client cannot
     /// claim that some other machine holds the bytes.
-    pub fn handle(
-        &mut self,
-        store: &mut Store,
-        device: [u8; 16],
-        packet: &[u8],
-    ) -> Vec<Vec<u8>> {
+    pub fn handle(&mut self, store: &mut Store, device: [u8; 16], packet: &[u8]) -> Vec<Vec<u8>> {
         if packet.len() < 2 || packet[0] != VER {
             return Vec::new();
         }
@@ -105,6 +101,7 @@ impl Server {
             T_NOTICE => self.on_notice(store, device, packet),
             T_SUPPLY => self.on_supply(store, device, packet),
             T_WANT => self.on_want(store, packet),
+            T_MISS => self.on_miss(store, device, packet),
             _ => Vec::new(),
         }
     }
@@ -185,12 +182,7 @@ impl Server {
         Some((gen, have))
     }
 
-    fn on_notice(
-        &mut self,
-        store: &mut Store,
-        device: [u8; 16],
-        packet: &[u8],
-    ) -> Vec<Vec<u8>> {
+    fn on_notice(&mut self, store: &mut Store, device: [u8; 16], packet: &[u8]) -> Vec<Vec<u8>> {
         let Some(notice) = decode_notice(packet) else {
             return Vec::new();
         };
@@ -202,10 +194,7 @@ impl Server {
                 match &decision {
                     Decision::Applied { .. } => log::info!("[drive-server] accepted {label}"),
                     Decision::Rejected(reason) => {
-                        log::info!(
-                            "[drive-server] rejected {label}: {}",
-                            reason_text(*reason)
-                        )
+                        log::info!("[drive-server] rejected {label}: {}", reason_text(*reason))
                     }
                 }
                 let mut out = vec![encode_decision(client_id, &decision)];
@@ -233,12 +222,7 @@ impl Server {
             .collect()
     }
 
-    fn on_supply(
-        &mut self,
-        store: &mut Store,
-        device: [u8; 16],
-        packet: &[u8],
-    ) -> Vec<Vec<u8>> {
+    fn on_supply(&mut self, store: &mut Store, device: [u8; 16], packet: &[u8]) -> Vec<Vec<u8>> {
         let Some((path, offset, bytes)) = decode_chunk(packet) else {
             return Vec::new();
         };
@@ -314,6 +298,23 @@ impl Server {
         }
         chunk_packets(T_GIVE, &path, &bytes)
     }
+
+    fn on_miss(&mut self, store: &mut Store, device: [u8; 16], packet: &[u8]) -> Vec<Vec<u8>> {
+        let Some((path, size, hash)) = decode_miss(packet) else {
+            return Vec::new();
+        };
+        let matched = self.drive.pulls().iter().any(|pull| {
+            pull.path == path && pull.device == device && pull.size == size && pull.hash == hash
+        });
+        if let Err(err) = self.drive.unavailable(store, device, &path, size, hash) {
+            log::error!("[drive-server] miss {path}: {err}");
+            return Vec::new();
+        }
+        if matched {
+            log::info!("[drive-server] {path} is no longer available");
+        }
+        Vec::new()
+    }
 }
 
 /// Where the client's saved snapshot lives, next to its token.
@@ -369,7 +370,12 @@ pub struct Client {
 impl Client {
     pub fn open(root: PathBuf, save_path: PathBuf) -> io::Result<Self> {
         let (before, gens, next_id, phase) = match load_snapshot(&save_path)? {
-            Some(saved) => (saved.items, saved.gens, saved.next_id.max(1), Phase::Announce),
+            Some(saved) => (
+                saved.items,
+                saved.gens,
+                saved.next_id.max(1),
+                Phase::Announce,
+            ),
             None => (BTreeMap::new(), BTreeMap::new(), 1, Phase::List),
         };
         Ok(Self {
@@ -496,13 +502,8 @@ impl Client {
                 },
             );
         }
-        let notices = crate::actions::plan_notices(
-            &self.before,
-            &after,
-            &self.gens,
-            [0u8; 16],
-            self.next_id,
-        );
+        let notices =
+            crate::actions::plan_notices(&self.before, &after, &self.gens, [0u8; 16], self.next_id);
         if notices.is_empty() {
             return;
         }
@@ -559,6 +560,17 @@ impl Client {
                 if reason == Reject::Taken {
                     self.next_id = self.next_id.max(id.saturating_add(1));
                 }
+                if reason == Reject::Missing {
+                    if let Some(path) = removed_path(&notice) {
+                        self.forget(path);
+                        log::info!("[drive-client] {path} is already gone");
+                        self.persist();
+                        if self.phase == Phase::Announce && self.pending.is_empty() {
+                            self.phase = Phase::List;
+                        }
+                        return;
+                    }
+                }
                 self.realign();
             }
         }
@@ -570,10 +582,13 @@ impl Client {
                 self.before.insert(path.clone(), Item::Folder);
                 self.gens.insert(path, gen);
             }
-            Notice::FileAdded { path, size, hash, .. }
-            | Notice::FileChanged { path, size, hash, .. } => {
-                self.before
-                    .insert(path.clone(), Item::File { size, hash });
+            Notice::FileAdded {
+                path, size, hash, ..
+            }
+            | Notice::FileChanged {
+                path, size, hash, ..
+            } => {
+                self.before.insert(path.clone(), Item::File { size, hash });
                 self.gens.insert(path, gen);
             }
             Notice::FileRemoved { path, .. } | Notice::FolderRemoved { path, .. } => {
@@ -623,8 +638,7 @@ impl Client {
 
     fn want_file(&mut self, path: String, hash: [u8; 32], size: u64, gen: u64) -> io::Result<()> {
         self.gens.insert(path.clone(), gen);
-        self.before
-            .insert(path.clone(), Item::File { size, hash });
+        self.before.insert(path.clone(), Item::File { size, hash });
         if self.local_matches(&path, hash, size)? {
             self.wants.retain(|want| want.path != path);
             return Ok(());
@@ -675,17 +689,17 @@ impl Client {
         let Some((path, size, hash)) = decode_ask(packet) else {
             return Ok(());
         };
-        let full = self.root.join(&path);
-        let bytes = match fs::read(&full) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        if bytes.len() as u64 != size || digest(&bytes) != hash {
-            return Ok(());
-        }
-        for chunk in chunk_packets(T_SUPPLY, &path, &bytes).into_iter().rev() {
-            self.queue.push_front(chunk);
+        match fs::read(self.root.join(&path)) {
+            Ok(bytes) if bytes.len() as u64 == size && digest(&bytes) == hash => {
+                for chunk in chunk_packets(T_SUPPLY, &path, &bytes).into_iter().rev() {
+                    self.queue.push_front(chunk);
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                log::info!("[drive-client] {path} is not available: {err}");
+                self.queue.push_back(encode_miss(&path, size, hash));
+            }
         }
         Ok(())
     }
@@ -1190,14 +1204,27 @@ fn decode_list(packet: &[u8]) -> Option<ListPacket> {
 fn encode_notice(notice: &Notice) -> Vec<u8> {
     let mut body = Vec::new();
     match notice {
-        Notice::FileAdded { id, path, size, hash, .. } => {
+        Notice::FileAdded {
+            id,
+            path,
+            size,
+            hash,
+            ..
+        } => {
             body.push(N_FILE_ADDED);
             push_u64(&mut body, *id);
             push_path(&mut body, path);
             push_u64(&mut body, *size);
             body.extend_from_slice(hash);
         }
-        Notice::FileChanged { id, path, size, hash, base, .. } => {
+        Notice::FileChanged {
+            id,
+            path,
+            size,
+            hash,
+            base,
+            ..
+        } => {
             body.push(N_FILE_CHANGED);
             push_u64(&mut body, *id);
             push_path(&mut body, path);
@@ -1334,7 +1361,23 @@ fn encode_ask(pull: &Pull) -> Vec<u8> {
 }
 
 fn decode_ask(packet: &[u8]) -> Option<(String, u64, [u8; 32])> {
-    let mut cur = Cur::new(body(packet, T_ASK)?);
+    decode_path_file(packet, T_ASK)
+}
+
+fn encode_miss(path: &str, size: u64, hash: [u8; 32]) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_path(&mut body, path);
+    push_u64(&mut body, size);
+    body.extend_from_slice(&hash);
+    packet(T_MISS, &body)
+}
+
+fn decode_miss(packet: &[u8]) -> Option<(String, u64, [u8; 32])> {
+    decode_path_file(packet, T_MISS)
+}
+
+fn decode_path_file(packet: &[u8], typ: u8) -> Option<(String, u64, [u8; 32])> {
+    let mut cur = Cur::new(body(packet, typ)?);
     let path = cur.path()?;
     let size = cur.u64()?;
     let hash = cur.hash()?;
@@ -1523,14 +1566,22 @@ fn decode_chunk(packet: &[u8]) -> Option<(String, u64, &[u8])> {
 
 fn stamp(notice: Notice, device: [u8; 16], id: u64) -> Notice {
     match notice {
-        Notice::FileAdded { path, size, hash, .. } => Notice::FileAdded {
+        Notice::FileAdded {
+            path, size, hash, ..
+        } => Notice::FileAdded {
             id,
             path,
             size,
             hash,
             device,
         },
-        Notice::FileChanged { path, size, hash, base, .. } => Notice::FileChanged {
+        Notice::FileChanged {
+            path,
+            size,
+            hash,
+            base,
+            ..
+        } => Notice::FileChanged {
             id,
             path,
             size,
@@ -1585,6 +1636,13 @@ fn decode_reject(code: u8) -> Option<Reject> {
     })
 }
 
+fn removed_path(notice: &Notice) -> Option<&str> {
+    match notice {
+        Notice::FileRemoved { path, .. } | Notice::FolderRemoved { path, .. } => Some(path),
+        _ => None,
+    }
+}
+
 fn reason_text(reason: Reject) -> &'static str {
     match reason {
         Reject::BadPath => "bad path",
@@ -1633,7 +1691,11 @@ fn relocate(path: &str, from: &str, to: &str) -> Option<String> {
 }
 
 fn relocate_map<T>(map: &mut BTreeMap<String, T>, from: &str, to: &str) {
-    let keys: Vec<String> = map.keys().filter(|path| under(path, from)).cloned().collect();
+    let keys: Vec<String> = map
+        .keys()
+        .filter(|path| under(path, from))
+        .cloned()
+        .collect();
     for key in keys {
         let Some(value) = map.remove(&key) else {
             continue;
@@ -1838,9 +1900,7 @@ mod tests {
         {
             let mut store = Store::open(&dir).unwrap();
             store.mkdir("notes", &[0u8; 16]).unwrap();
-            store
-                .put_file("notes/a.txt", b"hello", &[0u8; 16])
-                .unwrap();
+            store.put_file("notes/a.txt", b"hello", &[0u8; 16]).unwrap();
         }
         let mut store = Store::open(&dir).unwrap();
         let mut server = Server::open(&store);
@@ -1855,11 +1915,7 @@ mod tests {
                 ..
             })
         ));
-        let replies = server.handle(
-            &mut store,
-            [3u8; 16],
-            &list_packets(1, &BTreeMap::new())[0],
-        );
+        let replies = server.handle(&mut store, [3u8; 16], &list_packets(1, &BTreeMap::new())[0]);
         assert!(replies.iter().any(|packet| {
             matches!(decode_effect(packet), Some((Effect::Folder(path), _)) if path == "notes")
         }));
@@ -1947,6 +2003,173 @@ mod tests {
         let replies = server.handle(&mut store, [2u8; 16], &list_packets(2, &have)[0]);
         assert!(replies.iter().any(|packet| is_delete(packet, "notes")));
         assert!(server.drive().get("notes").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_ask_for_a_missing_file_is_a_miss_and_a_different_file_is_not() {
+        let root = scratch();
+        let drive = root.join("drive");
+        fs::create_dir_all(&drive).unwrap();
+        let mut client = Client::open(drive.clone(), root.join("aligned")).unwrap();
+        let hash = digest(b"gone");
+        client
+            .receive(&encode_ask(&Pull {
+                path: "a.txt".into(),
+                hash,
+                size: 4,
+                device: [1u8; 16],
+            }))
+            .unwrap();
+        let packet = client.take_next().unwrap();
+        assert_eq!(packet[1], T_MISS);
+        assert_eq!(decode_miss(&packet), Some(("a.txt".into(), 4, hash)));
+
+        fs::write(drive.join("a.txt"), b"other").unwrap();
+        client
+            .receive(&encode_ask(&Pull {
+                path: "a.txt".into(),
+                hash,
+                size: 4,
+                device: [1u8; 16],
+            }))
+            .unwrap();
+        assert!(client.take_next().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_miss_drops_an_unstored_file_and_keeps_a_file_a_change_did_not_replace() {
+        let dir = scratch();
+        let mut store = Store::open(&dir).unwrap();
+        let mut server = Server::open(&store);
+        let origin = [1u8; 16];
+        let bytes = b"one";
+        let old = digest(bytes);
+        let new = digest(b"two");
+        assert!(applied(
+            &server.handle(
+                &mut store,
+                origin,
+                &encode_notice(&Notice::FileAdded {
+                    id: 1,
+                    path: "new.txt".into(),
+                    size: 4,
+                    hash: digest(b"gone"),
+                    device: [9u8; 16],
+                }),
+            ),
+            1
+        ));
+        let ask = server
+            .drive()
+            .pulls()
+            .iter()
+            .find(|pull| pull.path == "new.txt")
+            .cloned()
+            .unwrap();
+        server.handle(
+            &mut store,
+            origin,
+            &encode_miss(&ask.path, ask.size, ask.hash),
+        );
+        assert!(server.drive().get("new.txt").is_none());
+        assert!(server.drive().pulls().is_empty());
+        assert!(store.get("new.txt").unwrap().is_none());
+
+        assert!(applied(
+            &server.handle(
+                &mut store,
+                origin,
+                &encode_notice(&Notice::FileAdded {
+                    id: 2,
+                    path: "a.txt".into(),
+                    size: bytes.len() as u64,
+                    hash: old,
+                    device: [9u8; 16],
+                }),
+            ),
+            2
+        ));
+        for chunk in chunk_packets(T_SUPPLY, "a.txt", bytes) {
+            server.handle(&mut store, origin, &chunk);
+        }
+        assert!(applied(
+            &server.handle(
+                &mut store,
+                origin,
+                &encode_notice(&Notice::FileChanged {
+                    id: 3,
+                    path: "a.txt".into(),
+                    size: 3,
+                    hash: new,
+                    device: [9u8; 16],
+                    base: 1,
+                }),
+            ),
+            3
+        ));
+        let ask = server
+            .drive()
+            .pulls()
+            .iter()
+            .find(|pull| pull.path == "a.txt")
+            .cloned()
+            .unwrap();
+        server.handle(
+            &mut store,
+            origin,
+            &encode_miss(&ask.path, ask.size, ask.hash),
+        );
+        assert!(server.drive().pulls().is_empty());
+        assert_eq!(store.read_file("a.txt").unwrap(), bytes);
+        assert!(matches!(
+            server.drive().get("a.txt").map(|node| &node.kind),
+            Some(Kind::File {
+                body: Body::Present,
+                hash,
+                ..
+            }) if *hash == old
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_removal_the_map_does_not_have_is_forgotten() {
+        let root = scratch();
+        let drive = root.join("drive");
+        fs::create_dir_all(&drive).unwrap();
+        let save = root.join("aligned");
+        let mut items = BTreeMap::new();
+        items.insert("notes".into(), Item::Folder);
+        let mut gens = BTreeMap::new();
+        gens.insert("notes".into(), 1u64);
+        save_snapshot(&save, 2, &items, &gens).unwrap();
+        let mut store = Store::open(&root.join("store")).unwrap();
+        let mut server = Server::open(&store);
+        let mut client = Client::open(drive, save).unwrap();
+        client.prepare().unwrap();
+        let notice = client.take_next().unwrap();
+        assert!(matches!(
+            decode_notice(&notice),
+            Some(Notice::FolderRemoved { ref path, .. }) if path == "notes"
+        ));
+        client.sent();
+        let replies = server.handle(&mut store, [1u8; 16], &notice);
+        assert!(replies.iter().any(|packet| {
+            matches!(
+                decode_decision(packet),
+                Some((_, Decision::Rejected(Reject::Missing)))
+            )
+        }));
+        for reply in &replies {
+            client.receive(reply).unwrap();
+        }
+        assert!(!client.contains("notes"));
+        client.prepare().unwrap();
+        let next = client.take_next().unwrap();
+        assert_eq!(next[1], T_LIST);
+        assert!(!client.contains("notes"));
         let _ = fs::remove_dir_all(&root);
     }
 }
