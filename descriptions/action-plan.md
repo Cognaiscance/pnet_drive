@@ -45,6 +45,10 @@ Each step finishes on its own, on `develop`, with `cargo test` passing. Do not s
 
 9. **Two clients.** One client adds a file. The other client's folder gains that file without a restart. A delete on one side moves the server copy to trash and removes it from the other folder. Restore on the page puts the file back in both folders.
 
+## Desired map
+
+The next model is a map of what the drive should be. A client sends one notice for a filesystem action and waits until the server has accepted it into the map. The server then runs a queue until the stored files match the map, and it asks for file bytes instead of receiving them unasked. The actions, the queue, and the tests are in [actions.md](actions.md) and `src/actions.rs`. The running client still reports snapshot diffs until that map is wired into the two programs.
+
 ## Check
 
 From this directory:
