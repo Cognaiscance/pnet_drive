@@ -73,3 +73,13 @@ The page, or a client, puts a trashed file back at its old path. This is not a f
 The path must be in trash and must be free in the map. If a parent folder is missing, it is created. If the path is taken, restore is refused and the trash entry stays. The map records the file as present. No device is asked.
 
 Other clients are told the folder, if one was created, and the file.
+
+## Sharing
+
+Sharing stays on the servers. The client is not told, and a shared file is not written into `~/Drive`.
+
+The page offers a contact next to each of this user's files and folders. The contact has to have accepted `drive-server`. A folder share covers the files stored under it. A file the server is still fetching is not sent until the bytes are stored. The page shows who a path is shared with, and unshare takes that grant back.
+
+The owner's server sends one notice at a time to the contact's `drive-server`, and retries it until that server answers. The notice is the same kind the client sends for its own folder. The contact's server writes it into a separate map, one map per contact, and asks for any bytes it does not already have. Those blobs live in the same blob store as this user's files. Removing one copy leaves the blob while the other copy still names it.
+
+Below this user's files, the page lists Shared. Each contact who is sharing something has a folder. A file still being fetched is marked loading. A stored file can be downloaded. Nothing in that section is offered back to the client.

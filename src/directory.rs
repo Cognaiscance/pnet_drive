@@ -254,7 +254,7 @@ fn rank_key(device: &DeviceRecord) -> (bool, u8, [u8; 16]) {
     (device.sg_rank == 0, device.sg_rank, device.id)
 }
 
-/// Top-ranked own server-grade device that runs `wellbeing-server`.
+/// Top-ranked own server-grade device that runs `drive-server`.
 ///
 /// Numbered ranks come first, lowest number first. Wire rank 0 means no rank
 /// and sorts last. An equal rank uses the lower device id. A device-grade
@@ -270,7 +270,7 @@ pub fn holds_report(dir: &Directory) -> bool {
     report_holder(dir).is_some_and(|holder| holder.id == dir.local_device)
 }
 
-/// Approved `wellbeing-server` on the top-ranked server-grade node.
+/// Approved `drive-server` on the top-ranked server-grade node.
 pub fn report_server(dir: &Directory) -> Option<Peer> {
     let holder = report_holder(dir)?;
     let app = holder
@@ -282,6 +282,79 @@ pub fn report_server(dir: &Directory) -> Option<Peer> {
         app: app.id,
         push_port: app.push_port,
     })
+}
+
+/// The contact whose approved `drive-server` app this id is, and that device.
+pub fn contact_of_server<'a>(
+    dir: &'a Directory,
+    app: &[u8; 16],
+) -> Option<(&'a ContactRecord, &'a DeviceRecord)> {
+    for contact in &dir.contacts {
+        for device in &contact.devices {
+            let server = device.apps.iter().any(|candidate| {
+                candidate.id == *app && candidate.approved && candidate.alias == SERVER_ALIAS
+            });
+            if server {
+                return Some((contact, device));
+            }
+        }
+    }
+    None
+}
+
+/// Approved `drive-server` on this contact's top-ranked server-grade device.
+pub fn contact_holder(contact: &ContactRecord) -> Option<Peer> {
+    let device = contact
+        .devices
+        .iter()
+        .filter(|device| {
+            device.grade == Grade::Server
+                && device
+                    .apps
+                    .iter()
+                    .any(|app| app.alias == SERVER_ALIAS && app.approved)
+        })
+        .min_by(|a, b| rank_key(a).cmp(&rank_key(b)))?;
+    let app = device
+        .apps
+        .iter()
+        .find(|app| app.alias == SERVER_ALIAS && app.approved)?;
+    Some(Peer {
+        device: device.id,
+        app: app.id,
+        push_port: app.push_port,
+    })
+}
+
+/// One contact who has accepted the calling app. Op `0x05`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accepted {
+    pub id: [u8; 16],
+    pub alias: String,
+}
+
+pub fn parse_accepts(reply: &[u8]) -> Result<Vec<Accepted>, ParseError> {
+    let mut cur = Cursor { data: reply, pos: 0 };
+    let status = cur.u8()?;
+    if status == 0x01 {
+        return Err(ParseError::Rejected {
+            code: reply.get(cur.pos).copied(),
+        });
+    }
+    if status != 0x00 {
+        return Err(ParseError::Status);
+    }
+    let count = cur.u8()? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = cur.array()?;
+        let alias = cur.str()?;
+        out.push(Accepted { id, alias });
+    }
+    if cur.pos != reply.len() {
+        return Err(ParseError::Trailing);
+    }
+    Ok(out)
 }
 
 /// Own device that has this approved `drive-client` app.

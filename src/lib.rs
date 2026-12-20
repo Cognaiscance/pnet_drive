@@ -2,6 +2,7 @@
 //!
 //! `drive-client` watches a folder on each device. `drive-server` stores the
 //! files and mounts `/apps/drive/` on the top-ranked server-grade node.
+//! Files shared with a contact stay on the servers.
 
 pub mod actions;
 pub mod directory;
@@ -9,6 +10,7 @@ pub mod local;
 pub mod log_setup;
 pub mod node;
 pub mod page;
+pub mod share;
 pub mod store;
 pub mod sync;
 pub mod wire;

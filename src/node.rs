@@ -15,6 +15,7 @@ use crate::APP_PROTOCOL;
 
 const OP_REGISTER: u8 = 0x00;
 const OP_GET_DATA: u8 = 0x02;
+const OP_GET_ACCEPTS: u8 = 0x05;
 const OP_SEND: u8 = 0x03;
 const OP_PUSH: u8 = 0x04;
 const STATUS_OK: u8 = 0x00;
@@ -170,6 +171,13 @@ impl NodeClient {
 
     pub fn get_data(&self, token: &[u8; 16]) -> Result<Vec<u8>, NodeError> {
         let mut buf = vec![OP_GET_DATA];
+        buf.extend_from_slice(token);
+        self.round_trip(&buf)
+    }
+
+    /// Contacts who have accepted this app's alias. Op `0x05`.
+    pub fn get_accepts(&self, token: &[u8; 16]) -> Result<Vec<u8>, NodeError> {
+        let mut buf = vec![OP_GET_ACCEPTS];
         buf.extend_from_slice(token);
         self.round_trip(&buf)
     }

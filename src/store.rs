@@ -3,6 +3,7 @@
 //! `tree` is the record. `blobs/` holds file bytes named by their SHA-256.
 //! The same hash is stored once.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -76,15 +77,26 @@ pub const TRASH_KEEP_MS: u64 = 48 * 60 * 60 * 1000;
 
 pub struct Store {
     dir: PathBuf,
+    blobs: PathBuf,
+    /// Hashes another tree still needs. A delete in this tree must not remove them.
+    retained: HashSet<[u8; 32]>,
     entries: Vec<Entry>,
     trash: Vec<TrashItem>,
 }
 
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Self> {
+        Self::open_with_blobs(dir, &dir.join("blobs"))
+    }
+
+    /// A tree in `dir` whose file bytes live in `blobs`.
+    ///
+    /// Shared maps use this so a contact's files stay out of the user's tree
+    /// and still share one blob store.
+    pub fn open_with_blobs(dir: &Path, blobs: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        fs::create_dir_all(dir.join("blobs"))?;
+        fs::create_dir_all(blobs)?;
         let record = dir.join("tree");
         let entries = match fs::read_to_string(&record) {
             Ok(text) => parse_tree(&text).map_err(|err| {
@@ -103,6 +115,8 @@ impl Store {
         };
         let mut store = Self {
             dir: dir.to_path_buf(),
+            blobs: blobs.to_path_buf(),
+            retained: HashSet::new(),
             entries,
             trash,
         };
@@ -114,6 +128,30 @@ impl Store {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Remember hashes that belong to another tree sharing this blob store.
+    pub fn retain(&mut self, hashes: impl IntoIterator<Item = [u8; 32]>) {
+        self.retained.clear();
+        self.retained.extend(hashes);
+    }
+
+    pub fn blob_dir(&self) -> &Path {
+        &self.blobs
+    }
+
+    /// Content hashes this tree still names, including trash.
+    pub fn blob_hashes(&self) -> Vec<[u8; 32]> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            if let Kind::File { hash, .. } = entry.kind {
+                out.push(hash);
+            }
+        }
+        for item in &self.trash {
+            out.push(item.hash);
+        }
+        out
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -304,22 +342,13 @@ impl Store {
                 kept.push(item);
             }
         }
-        for item in &expired {
-            let live = self.entries.iter().any(|entry| {
-                matches!(entry.kind, Kind::File { hash: other, .. } if other == item.hash)
-            });
-            let still = kept.iter().any(|other| other.hash == item.hash);
-            if !live && !still {
-                let blob = self.blob_path(&item.hash);
-                if blob.exists() {
-                    fs::remove_file(blob)?;
-                }
-            }
-        }
         let changed = !expired.is_empty();
         self.trash = kept;
         if changed {
             self.write_trash()?;
+        }
+        for item in &expired {
+            self.release_blob(&item.hash)?;
         }
         Ok(())
     }
@@ -368,16 +397,8 @@ impl Store {
             return Err(StoreError::IsAFolder);
         };
         self.entries.remove(index);
-        let used = self.entries.iter().any(|entry| {
-            matches!(entry.kind, Kind::File { hash: other, .. } if other == hash)
-        });
-        if !used {
-            let blob = self.blob_path(&hash);
-            if blob.exists() {
-                fs::remove_file(blob)?;
-            }
-        }
-        self.write_tree()
+        self.write_tree()?;
+        self.release_blob(&hash)
     }
 
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, StoreError> {
@@ -447,7 +468,55 @@ impl Store {
     }
 
     fn blob_path(&self, hash: &[u8; 32]) -> PathBuf {
-        self.dir.join("blobs").join(hex(hash))
+        self.blobs.join(hex(hash))
+    }
+
+    /// Drop a blob nobody in this store, the retained set, or a sibling tree still names.
+    fn release_blob(&self, hash: &[u8; 32]) -> Result<(), StoreError> {
+        if self.hash_kept(hash) || self.disk_mentions(hash) {
+            return Ok(());
+        }
+        let blob = self.blob_path(hash);
+        if blob.exists() {
+            fs::remove_file(blob)?;
+        }
+        Ok(())
+    }
+
+    fn hash_kept(&self, hash: &[u8; 32]) -> bool {
+        if self.retained.contains(hash) {
+            return true;
+        }
+        self.entries.iter().any(|entry| {
+            matches!(entry.kind, Kind::File { hash: other, .. } if other == *hash)
+        }) || self.trash.iter().any(|item| item.hash == *hash)
+    }
+
+    /// True when a tree file next to the blob directory still writes this hash.
+    ///
+    /// The user's tree and each incoming contact tree share `blobs/`. A delete
+    /// in one tree must leave a blob the other tree still names.
+    fn disk_mentions(&self, hash: &[u8; 32]) -> bool {
+        let Some(root) = self.blobs.parent() else {
+            return false;
+        };
+        let needle = hex(hash);
+        if file_contains(&root.join("tree"), &needle) || file_contains(&root.join("trash"), &needle)
+        {
+            return true;
+        }
+        let Ok(incoming) = fs::read_dir(root.join("incoming")) else {
+            return false;
+        };
+        for entry in incoming.flatten() {
+            let path = entry.path();
+            if file_contains(&path.join("tree"), &needle)
+                || file_contains(&path.join("trash"), &needle)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn write_tree(&self) -> Result<(), StoreError> {
@@ -547,6 +616,12 @@ fn is_child(folder: &str, path: &str) -> bool {
         rest
     };
     !rest.is_empty() && !rest.contains('/')
+}
+
+fn file_contains(path: &Path, needle: &str) -> bool {
+    fs::read_to_string(path)
+        .map(|text| text.contains(needle))
+        .unwrap_or(false)
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {

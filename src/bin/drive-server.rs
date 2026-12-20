@@ -7,8 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use pnet_drive::directory::{self, Directory};
 use pnet_drive::node::{self, NodeClient};
 use pnet_drive::page;
+use pnet_drive::share::{Person, Route, ShareBook};
 use pnet_drive::store::Store;
 use pnet_drive::sync;
 use pnet_drive::wire::Server;
@@ -19,6 +21,8 @@ use pnet_drive::{
 struct Held {
     server: Server,
     store: Store,
+    book: ShareBook,
+    contacts: Vec<Person>,
 }
 
 fn main() {
@@ -63,7 +67,19 @@ fn main() {
     let held = match Store::open(&dir) {
         Ok(store) => {
             let server = Server::open(&store);
-            Arc::new(Mutex::new(Held { server, store }))
+            let book = match ShareBook::open(&dir) {
+                Ok(book) => book,
+                Err(err) => {
+                    log::error!("[drive-server] shares: {err}");
+                    std::process::exit(1);
+                }
+            };
+            Arc::new(Mutex::new(Held {
+                server,
+                store,
+                book,
+                contacts: Vec::new(),
+            }))
         }
         Err(err) => {
             log::error!("[drive-server] store {}: {err}", dir.display());
@@ -120,27 +136,58 @@ fn push_loop(
     let mut queues: HashMap<[u8; 16], OutQueue> = HashMap::new();
     let mut order: VecDeque<[u8; 16]> = VecDeque::new();
     let mut buf = [0u8; 8192];
+    let mut seen: Option<Seen> = None;
     loop {
         match socket.recv(&mut buf) {
             Ok(n) => {
                 if let Some(push) = node::parse_push(&buf[..n]) {
-                    if let Some(device) = client_device(&node, &token, &push.sender_app) {
-                        let replies = {
-                            let mut guard = held.lock().unwrap_or_else(|err| err.into_inner());
-                            let Held { server, store } = &mut *guard;
-                            server.handle(store, device, &push.payload)
-                        };
-                        if !replies.is_empty() {
-                            let queue = queues.entry(device).or_insert_with(|| OutQueue {
-                                app: push.sender_app,
-                                packets: VecDeque::new(),
-                            });
-                            let idle = queue.packets.is_empty();
-                            queue.app = push.sender_app;
-                            queue.packets.extend(replies);
-                            if idle {
-                                order.push_back(device);
-                            }
+                    let fresh = refresh(&node, &token, &mut seen);
+                    if let Some(fresh) = fresh {
+                        apply_directory(&held, &fresh);
+                    }
+                    match sender(&seen, &push.sender_app) {
+                        Some(Who::Client(device)) => {
+                            let replies = {
+                                let mut guard = held.lock().unwrap_or_else(|err| err.into_inner());
+                                let Held {
+                                    server,
+                                    store,
+                                    book,
+                                    ..
+                                } = &mut *guard;
+                                let rev = server.drive().rev();
+                                let replies = server.handle(store, device, &push.payload);
+                                let effects = server.drive().since(rev);
+                                book.observe(server.drive(), &effects);
+                                book.protect(store);
+                                replies
+                            };
+                            enqueue(&mut queues, &mut order, device, push.sender_app, replies);
+                        }
+                        Some(Who::Contact { user, device }) => {
+                            let replies = {
+                                let mut guard = held.lock().unwrap_or_else(|err| err.into_inner());
+                                let Held {
+                                    server,
+                                    store,
+                                    book,
+                                    ..
+                                } = &mut *guard;
+                                book.incoming(
+                                    store,
+                                    server.drive(),
+                                    user,
+                                    device,
+                                    push.sender_app,
+                                    &push.payload,
+                                )
+                            };
+                            enqueue(&mut queues, &mut order, device, push.sender_app, replies);
+                        }
+                        None => {
+                            log::error!(
+                                "[drive-server] the packet did not come from an approved drive client"
+                            );
                         }
                     }
                 }
@@ -153,7 +200,129 @@ fn push_loop(
                 thread::sleep(Duration::from_millis(200));
             }
         }
+        let stale = match &seen {
+            None => true,
+            Some(seen) => seen.at.elapsed() >= Duration::from_secs(2),
+        };
+        if stale {
+            if let Some(fresh) = refresh(&node, &token, &mut seen) {
+                apply_directory(&held, &fresh);
+            }
+        }
+        let share_packets = {
+            let mut guard = held.lock().unwrap_or_else(|err| err.into_inner());
+            let Held { server, book, .. } = &mut *guard;
+            book.outgoing(server.drive())
+        };
+        for packet in share_packets {
+            enqueue(
+                &mut queues,
+                &mut order,
+                packet.device,
+                packet.app,
+                vec![packet.packet],
+            );
+        }
         send_outbox(&node, &token, &mut queues, &mut order);
+    }
+}
+
+struct Seen {
+    at: std::time::Instant,
+    dir: Directory,
+    contacts: Vec<Person>,
+    routes: Vec<Route>,
+}
+
+enum Who {
+    Client([u8; 16]),
+    Contact { user: [u8; 16], device: [u8; 16] },
+}
+
+fn refresh(node: &NodeClient, token: &[u8; 16], seen: &mut Option<Seen>) -> Option<Seen> {
+    let reply = node.get_data(token).ok()?;
+    let dir = directory::parse_get_data(&reply).ok()?;
+    let accepts = node
+        .get_accepts(token)
+        .ok()
+        .and_then(|reply| directory::parse_accepts(&reply).ok())
+        .unwrap_or_default();
+    let contacts: Vec<Person> = accepts
+        .iter()
+        .map(|accepted| Person {
+            id: accepted.id,
+            alias: accepted.alias.clone(),
+        })
+        .collect();
+    let mut routes = Vec::new();
+    for person in &contacts {
+        let Some(contact) = dir.contacts.iter().find(|contact| contact.id == person.id) else {
+            continue;
+        };
+        let Some(peer) = directory::contact_holder(contact) else {
+            continue;
+        };
+        routes.push(Route {
+            contact: person.id,
+            device: peer.device,
+            app: peer.app,
+        });
+    }
+    let fresh = Seen {
+        at: std::time::Instant::now(),
+        dir,
+        contacts,
+        routes,
+    };
+    *seen = Some(Seen {
+        at: fresh.at,
+        dir: fresh.dir.clone(),
+        contacts: fresh.contacts.clone(),
+        routes: fresh.routes.clone(),
+    });
+    Some(fresh)
+}
+
+fn apply_directory(held: &Mutex<Held>, seen: &Seen) {
+    let mut guard = held.lock().unwrap_or_else(|err| err.into_inner());
+    for contact in &seen.dir.contacts {
+        guard.book.set_alias(contact.id, &contact.alias);
+    }
+    guard.book.set_routes(&seen.routes);
+    guard.contacts = seen.contacts.clone();
+}
+
+fn sender(seen: &Option<Seen>, app: &[u8; 16]) -> Option<Who> {
+    let seen = seen.as_ref()?;
+    if let Some(device) = directory::client_device(&seen.dir, app) {
+        return Some(Who::Client(device));
+    }
+    let (contact, device) = directory::contact_of_server(&seen.dir, app)?;
+    Some(Who::Contact {
+        user: contact.id,
+        device: device.id,
+    })
+}
+
+fn enqueue(
+    queues: &mut HashMap<[u8; 16], OutQueue>,
+    order: &mut VecDeque<[u8; 16]>,
+    device: [u8; 16],
+    app: [u8; 16],
+    replies: Vec<Vec<u8>>,
+) {
+    if replies.is_empty() {
+        return;
+    }
+    let queue = queues.entry(device).or_insert_with(|| OutQueue {
+        app,
+        packets: VecDeque::new(),
+    });
+    let idle = queue.packets.is_empty();
+    queue.app = app;
+    queue.packets.extend(replies);
+    if idle {
+        order.push_back(device);
     }
 }
 
@@ -209,25 +378,6 @@ fn send_outbox(
     }
 }
 
-fn client_device(node: &NodeClient, token: &[u8; 16], app_id: &[u8; 16]) -> Option<[u8; 16]> {
-    match node.get_data(token).and_then(|reply| {
-        pnet_drive::directory::parse_get_data(&reply)
-            .map_err(|_| pnet_drive::node::NodeError::Unexpected)
-    }) {
-        Ok(dir) => {
-            let device = pnet_drive::directory::client_device(&dir, app_id);
-            if device.is_none() {
-                log::error!("[drive-server] the packet did not come from an approved drive client");
-            }
-            device
-        }
-        Err(err) => {
-            log::error!("[drive-server] directory: {err}");
-            None
-        }
-    }
-}
-
 fn http_loop(listener: TcpListener, held: Arc<Mutex<Held>>) {
     loop {
         match listener.accept() {
@@ -260,8 +410,13 @@ fn serve_http(mut stream: TcpStream, held: &Mutex<Held>) -> Result<(), String> {
     }
     let response = {
         let mut guard = held.lock().unwrap_or_else(|err| err.into_inner());
-        let Held { server, store } = &mut *guard;
-        page::handle(server.drive_mut(), store, &raw)
+        let Held {
+            server,
+            store,
+            book,
+            contacts,
+        } = &mut *guard;
+        page::handle_with(server.drive_mut(), store, book, contacts, &raw)
     };
     stream.write_all(&response).map_err(|err| err.to_string())
 }

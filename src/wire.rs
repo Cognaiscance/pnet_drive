@@ -41,6 +41,8 @@ const T_GIVE: u8 = 8;
 const T_GEN: u8 = 9;
 const T_DONE: u8 = 10;
 const T_MISS: u8 = 11;
+/// A notice for one contact's shared map. The user's own map ignores it.
+const T_SHARE: u8 = 12;
 
 const N_FILE_ADDED: u8 = 1;
 const N_FILE_CHANGED: u8 = 2;
@@ -1199,6 +1201,48 @@ fn decode_list(packet: &[u8]) -> Option<ListPacket> {
         total,
         entries,
     })
+}
+
+pub(crate) fn encode_share(notice: &Notice) -> Vec<u8> {
+    let mut packet = encode_notice(notice);
+    packet[1] = T_SHARE;
+    packet
+}
+
+pub(crate) fn decode_share(packet: &[u8]) -> Option<Notice> {
+    if packet.len() < 2 || packet[0] != VER || packet[1] != T_SHARE {
+        return None;
+    }
+    let mut as_notice = packet.to_vec();
+    as_notice[1] = T_NOTICE;
+    decode_notice(&as_notice)
+}
+
+pub(crate) fn decision_packet(id: u64, decision: &Decision) -> Vec<u8> {
+    encode_decision(id, decision)
+}
+
+pub(crate) fn read_decision(packet: &[u8]) -> Option<(u64, Decision)> {
+    decode_decision(packet)
+}
+
+pub(crate) fn want_packet(path: &str, hash: &[u8; 32]) -> Vec<u8> {
+    encode_want(path, hash)
+}
+
+pub(crate) fn read_want(packet: &[u8]) -> Option<(String, [u8; 32])> {
+    decode_want(packet)
+}
+
+pub(crate) fn give_packets(path: &str, bytes: &[u8]) -> Vec<Vec<u8>> {
+    chunk_packets(T_GIVE, path, bytes)
+}
+
+pub(crate) fn read_give(packet: &[u8]) -> Option<(String, u64, &[u8])> {
+    if packet.len() < 2 || packet[1] != T_GIVE {
+        return None;
+    }
+    decode_chunk(packet)
 }
 
 fn encode_notice(notice: &Notice) -> Vec<u8> {

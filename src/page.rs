@@ -7,12 +7,17 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::actions::{Body, Decision, Drive, Kind as MapKind, Notice, Reject};
+use crate::share::{Person, ShareBook};
 use crate::store::{self, Entry, Kind, Store, StoreError, TrashItem};
 
 const WEB_WRITER: [u8; 16] = [0u8; 16];
 
 pub fn render(entries: &[Entry], note: Option<&str>) -> String {
-    document("Drive", &drive_inner(&rows_from_entries(entries), note, 0))
+    let book = ShareBook::memory();
+    document(
+        "Drive",
+        &drive_inner(&rows_from_entries(entries), note, 0, &book, &[]),
+    )
 }
 
 struct Row {
@@ -70,7 +75,13 @@ fn rows_from_drive(drive: &Drive) -> Vec<Row> {
         .collect()
 }
 
-fn drive_inner(entries: &[Row], note: Option<&str>, rev: u64) -> String {
+fn drive_inner(
+    entries: &[Row],
+    note: Option<&str>,
+    rev: u64,
+    book: &ShareBook,
+    contacts: &[Person],
+) -> String {
     let mut body = format!("<div id=\"drive\" data-rev=\"{rev}\">\n");
     body.push_str(
         "<header class=\"top\">\n<h1><a class=\"nav\" href=\"?raw=1\">Drive</a></h1>\n\
@@ -86,9 +97,11 @@ fn drive_inner(entries: &[Row], note: Option<&str>, rev: u64) -> String {
     if entries.is_empty() {
         body.push_str("<p class=\"empty\">This folder is empty.</p>\n");
     } else {
-        render_tree(&mut body, entries, "");
+        render_tree(&mut body, entries, "", book, contacts);
     }
-    body.push_str("</section>\n</div>\n");
+    body.push_str("</section>\n");
+    body.push_str(&shared_section(book));
+    body.push_str("</div>\n");
     body
 }
 
@@ -158,7 +171,13 @@ pub fn folder_query(request_line: &str) -> Result<Option<String>, ()> {
 
 const CONFIRM: &str = "onclick=\"event.stopPropagation(); return confirm('Are you sure?');\"";
 
-fn render_tree(body: &mut String, entries: &[Row], parent: &str) {
+fn render_tree(
+    body: &mut String,
+    entries: &[Row],
+    parent: &str,
+    book: &ShareBook,
+    contacts: &[Person],
+) {
     let mut children: Vec<&Row> = entries
         .iter()
         .filter(|entry| is_child(parent, &entry.path))
@@ -177,7 +196,7 @@ fn render_tree(body: &mut String, entries: &[Row], parent: &str) {
                 body.push_str("\"><summary><span class=\"twist\"></span><span class=\"name\">");
                 body.push_str(&esc(entry.name()));
                 body.push_str("</span>");
-                delete_form(body, &entry.path);
+                acts(body, &entry.path, book, contacts);
                 body.push_str("</summary>\n");
                 body.push_str(&forms(&entry.path));
                 if !entries
@@ -186,7 +205,7 @@ fn render_tree(body: &mut String, entries: &[Row], parent: &str) {
                 {
                     body.push_str("<p class=\"empty\">This folder is empty.</p>\n");
                 } else {
-                    render_tree(body, entries, &entry.path);
+                    render_tree(body, entries, &entry.path, book, contacts);
                 }
                 body.push_str("</details></li>\n");
             }
@@ -208,12 +227,161 @@ fn render_tree(body: &mut String, entries: &[Row], parent: &str) {
                 body.push_str("<span class=\"size\">");
                 body.push_str(&format_size(size));
                 body.push_str("</span>");
-                delete_form(body, &entry.path);
+                acts(body, &entry.path, book, contacts);
                 body.push_str("</li>\n");
             }
         }
     }
     body.push_str("</ul>\n");
+}
+
+fn acts(body: &mut String, path: &str, book: &ShareBook, contacts: &[Person]) {
+    body.push_str("<span class=\"acts\">");
+    share_controls(body, path, book, contacts);
+    delete_form(body, path);
+    body.push_str("</span>");
+}
+
+fn share_controls(body: &mut String, path: &str, book: &ShareBook, contacts: &[Person]) {
+    let exact = book.granted_to(path);
+    for id in book.audience(path) {
+        body.push_str("<span class=\"who\">");
+        body.push_str(&esc(&book.alias_of(&id)));
+        body.push_str("</span>");
+        if !exact.contains(&id) {
+            continue;
+        }
+        body.push_str(
+            "<form method=\"post\"><input type=\"hidden\" name=\"action\" value=\"unshare\"><input type=\"hidden\" name=\"path\" value=\"",
+        );
+        body.push_str(&esc(path));
+        body.push_str("\"><input type=\"hidden\" name=\"contact\" value=\"");
+        body.push_str(&hex_id(&id));
+        body.push_str("\"><button type=\"submit\" ");
+        body.push_str(CONFIRM);
+        body.push_str(">Unshare</button></form>");
+    }
+    if contacts.is_empty() {
+        return;
+    }
+    body.push_str(
+        "<form method=\"post\" class=\"share\"><input type=\"hidden\" name=\"action\" value=\"share\"><input type=\"hidden\" name=\"path\" value=\"",
+    );
+    body.push_str(&esc(path));
+    body.push_str("\"><select name=\"contact\" required><option value=\"\" disabled selected>Share with</option>");
+    for person in contacts {
+        body.push_str("<option value=\"");
+        body.push_str(&hex_id(&person.id));
+        body.push_str("\">");
+        body.push_str(&esc(&person.alias));
+        body.push_str("</option>");
+    }
+    body.push_str("</select><button type=\"submit\">Share</button></form>");
+}
+
+fn shared_section(book: &ShareBook) -> String {
+    let mut body = String::from("<section class=\"card\" id=\"shared\"><h2>Shared</h2>\n");
+    let folders = book.shared_folders();
+    if folders.is_empty() {
+        body.push_str("<p class=\"empty\">No one has shared a file with you.</p>\n");
+    } else {
+        body.push_str("<ul class=\"tree\">\n");
+        for folder in &folders {
+            body.push_str("<li><details data-path=\"shared/");
+            body.push_str(&hex_id(&folder.contact));
+            body.push_str("\"><summary><span class=\"twist\"></span><span class=\"name\">");
+            body.push_str(&esc(&folder.alias));
+            body.push_str("</span></summary>\n");
+            if folder.files.is_empty() {
+                body.push_str("<p class=\"empty\">This folder is empty.</p>\n");
+            } else {
+                render_shared(&mut body, &folder.files, "", &folder.contact);
+            }
+            body.push_str("</details></li>\n");
+        }
+        body.push_str("</ul>\n");
+    }
+    body.push_str("</section>\n");
+    body
+}
+
+fn render_shared(
+    body: &mut String,
+    files: &[crate::share::SharedFile],
+    parent: &str,
+    contact: &[u8; 16],
+) {
+    let mut children: Vec<&crate::share::SharedFile> = files
+        .iter()
+        .filter(|file| is_child(parent, &file.path))
+        .collect();
+    children.sort_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.path.cmp(&b.path)));
+    body.push_str("<ul class=\"tree\">\n");
+    for file in children {
+        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+        if file.folder {
+            body.push_str("<li><details data-path=\"shared/");
+            body.push_str(&hex_id(contact));
+            body.push('/');
+            body.push_str(&esc(&file.path));
+            body.push_str("\"><summary><span class=\"twist\"></span><span class=\"name\">");
+            body.push_str(&esc(name));
+            body.push_str("</span></summary>\n");
+            render_shared(body, files, &file.path, contact);
+            body.push_str("</details></li>\n");
+        } else if file.waiting {
+            body.push_str("<li class=\"file\"><span class=\"name\">");
+            body.push_str(&esc(name));
+            body.push_str(
+                "</span><span class=\"wait\" role=\"status\"><span class=\"spin\"></span>Loading</span></li>\n",
+            );
+        } else {
+            body.push_str("<li class=\"file\"><a href=\"file?raw=1&amp;shared=");
+            body.push_str(&hex_id(contact));
+            body.push_str("&amp;path=");
+            body.push_str(&url_enc(&file.path));
+            body.push_str("\">");
+            body.push_str(&esc(name));
+            body.push_str("</a><span class=\"size\">");
+            body.push_str(&format_size(file.size));
+            body.push_str("</span></li>\n");
+        }
+    }
+    body.push_str("</ul>\n");
+}
+
+fn hex_id(id: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for byte in id {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn parse_id(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let bytes = text.as_bytes();
+    for (index, slot) in out.iter_mut().enumerate() {
+        let hi = match bytes[index * 2] {
+            b @ b'0'..=b'9' => b - b'0',
+            b @ b'a'..=b'f' => b - b'a' + 10,
+            b @ b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        let lo = match bytes[index * 2 + 1] {
+            b @ b'0'..=b'9' => b - b'0',
+            b @ b'a'..=b'f' => b - b'a' + 10,
+            b @ b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 fn delete_form(body: &mut String, path: &str) {
@@ -485,7 +653,12 @@ summary::-webkit-details-marker { display: none; }
 details[open] > summary .twist::before { content: "▾"; }
 .name, .file a { flex: 1; min-width: 0; }
 .size { color: var(--muted); font-variant-numeric: tabular-nums; }
-summary form, .file form { margin-left: auto; }
+.acts { margin-left: auto; display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; justify-content: flex-end; }
+.acts form { margin: 0; }
+.who { color: var(--muted); font-size: 0.85rem; }
+select { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; padding: .28rem .4rem; }
+#shared { margin-top: 1.4rem; }
+h2 { font-family: Georgia, "Iowan Old Style", Palatino, serif; font-size: 1.25rem; font-weight: 600; margin: 0.4rem 0; }
 .wait {
   display: inline-flex; align-items: center; gap: 0.35rem;
   color: var(--gold); white-space: nowrap;
@@ -502,13 +675,48 @@ summary form, .file form { margin-left: auto; }
 "#;
 
 pub fn handle(drive: &mut Drive, store: &mut Store, raw: &[u8]) -> Vec<u8> {
+    let mut book = ShareBook::memory();
+    handle_with(drive, store, &mut book, &[], raw)
+}
+
+pub fn handle_with(
+    drive: &mut Drive,
+    store: &mut Store,
+    book: &mut ShareBook,
+    contacts: &[Person],
+    raw: &[u8],
+) -> Vec<u8> {
+    book.protect(store);
     let partial = wants_partial(raw);
     let Some(req) = parse_request(raw) else {
         return http_response(400, "Bad Request", "<p>Bad request.</p>");
     };
     match req {
-        Req::List { folder } => list_page(drive, &folder, None, partial),
-        Req::Download { path } => {
+        Req::List { folder } => list_page(drive, book, contacts, &folder, None, partial),
+        Req::Download { path, shared } => {
+            if let Some(contact) = shared {
+                if book.shared_waiting(contact, &path) {
+                    return list_page(
+                        drive,
+                        book,
+                        contacts,
+                        "",
+                        Some("That file is still loading."),
+                        false,
+                    );
+                }
+                return match book.read_shared(contact, &path) {
+                    Some(bytes) => file_response(&path, &bytes),
+                    None => list_page(
+                        drive,
+                        book,
+                        contacts,
+                        "",
+                        Some("That file is not in the drive."),
+                        false,
+                    ),
+                };
+            }
             let waiting = matches!(
                 drive.get(&path).map(|node| &node.kind),
                 Some(MapKind::File {
@@ -517,16 +725,31 @@ pub fn handle(drive: &mut Drive, store: &mut Store, raw: &[u8]) -> Vec<u8> {
                 })
             );
             if waiting {
-                list_page(drive, "", Some("That file is still loading."), false)
+                list_page(
+                    drive,
+                    book,
+                    contacts,
+                    "",
+                    Some("That file is still loading."),
+                    false,
+                )
             } else {
                 match store.read_file(&path) {
                     Ok(bytes) => file_response(&path, &bytes),
-                    Err(_) => list_page(drive, "", Some("That file is not in the drive."), false),
+                    Err(_) => list_page(
+                        drive,
+                        book,
+                        contacts,
+                        "",
+                        Some("That file is not in the drive."),
+                        false,
+                    ),
                 }
             }
         }
         Req::Mkdir { folder, name } => {
             let back = folder.clone();
+            let before = drive.rev();
             let made = child_path(&folder, &name).and_then(|path| {
                 submit_notice(
                     drive,
@@ -538,10 +761,16 @@ pub fn handle(drive: &mut Drive, store: &mut Store, raw: &[u8]) -> Vec<u8> {
                     },
                 )
             });
+            if made.is_ok() {
+                book.observe(drive, &drive.since(before));
+                book.protect(store);
+            }
             match made {
-                Ok(()) if partial => list_page(drive, &back, None, true),
+                Ok(()) if partial => list_page(drive, book, contacts, &back, None, true),
                 Ok(()) => redirect(&back),
-                Err(err) => list_page(drive, &back, Some(&err.to_string()), partial),
+                Err(err) => {
+                    list_page(drive, book, contacts, &back, Some(&err.to_string()), partial)
+                }
             }
         }
         Req::Upload {
@@ -550,19 +779,68 @@ pub fn handle(drive: &mut Drive, store: &mut Store, raw: &[u8]) -> Vec<u8> {
             bytes,
         } => {
             let back = folder.clone();
+            let before = drive.rev();
             match upload_notice(drive, store, &folder, &name, &bytes) {
-                Ok(()) if partial => list_page(drive, &back, None, true),
-                Ok(()) => redirect(&back),
-                Err(err) => list_page(drive, &back, Some(&err.to_string()), partial),
+                Ok(()) => {
+                    book.observe(drive, &drive.since(before));
+                    book.protect(store);
+                    if partial {
+                        list_page(drive, book, contacts, &back, None, true)
+                    } else {
+                        redirect(&back)
+                    }
+                }
+                Err(err) => {
+                    list_page(drive, book, contacts, &back, Some(&err.to_string()), partial)
+                }
             }
         }
         Req::Delete { path } => {
             let _ = store.sweep(store::now_ms());
             let back = parent_folder(&path);
+            let before = drive.rev();
             match delete_notice(drive, store, &path) {
-                Ok(()) if partial => list_page(drive, &back, None, true),
+                Ok(()) => {
+                    book.observe(drive, &drive.since(before));
+                    book.protect(store);
+                    if partial {
+                        list_page(drive, book, contacts, &back, None, true)
+                    } else {
+                        redirect(&back)
+                    }
+                }
+                Err(err) => {
+                    list_page(drive, book, contacts, &back, Some(&err.to_string()), partial)
+                }
+            }
+        }
+        Req::Share { path, contact } => {
+            let back = parent_folder(&path);
+            if !contacts.iter().any(|person| person.id == contact) {
+                return list_page(
+                    drive,
+                    book,
+                    contacts,
+                    &back,
+                    Some("That contact has not accepted Drive."),
+                    partial,
+                );
+            }
+            match book.grant(drive, contact, &path) {
+                Ok(()) if partial => list_page(drive, book, contacts, &back, None, true),
                 Ok(()) => redirect(&back),
-                Err(err) => list_page(drive, &back, Some(&err.to_string()), partial),
+                Err(err) => {
+                    list_page(drive, book, contacts, &back, Some(&err.to_string()), partial)
+                }
+            }
+        }
+        Req::Unshare { path, contact } => {
+            let back = parent_folder(&path);
+            book.revoke(drive, contact, &path);
+            if partial {
+                list_page(drive, book, contacts, &back, None, true)
+            } else {
+                redirect(&back)
             }
         }
         Req::Trash => trash_page(drive, store, None, partial),
@@ -734,8 +1012,16 @@ fn redirect_trash() -> Vec<u8> {
     b"HTTP/1.1 303 See Other\r\nLocation: ?raw=1&trash=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
 }
 
-fn list_page(drive: &Drive, _folder: &str, note: Option<&str>, partial: bool) -> Vec<u8> {
-    let inner = drive_inner(&rows_from_drive(drive), note, drive.rev());
+fn list_page(
+    drive: &Drive,
+    book: &ShareBook,
+    contacts: &[Person],
+    _folder: &str,
+    note: Option<&str>,
+    partial: bool,
+) -> Vec<u8> {
+    let rev = drive.rev().wrapping_add(book.rev());
+    let inner = drive_inner(&rows_from_drive(drive), note, rev, book, contacts);
     let html = if partial {
         inner
     } else {
@@ -782,6 +1068,15 @@ enum Req {
     Trash,
     Download {
         path: String,
+        shared: Option<[u8; 16]>,
+    },
+    Share {
+        path: String,
+        contact: [u8; 16],
+    },
+    Unshare {
+        path: String,
+        contact: [u8; 16],
     },
     Mkdir {
         folder: String,
@@ -825,6 +1120,7 @@ fn parse_request(raw: &[u8]) -> Option<Req> {
         }),
         ("GET", "/file") => Some(Req::Download {
             path: query_value(query, "path")?,
+            shared: query_value(query, "shared").as_deref().and_then(parse_id),
         }),
         ("POST", "/") => parse_post(content_type, body),
         _ => None,
@@ -861,6 +1157,14 @@ fn parse_post(content_type: &str, body: &[u8]) -> Option<Req> {
             "delete" => Some(Req::Delete {
                 path: field_text(&fields, "path")?,
             }),
+            "share" => Some(Req::Share {
+                path: field_text(&fields, "path")?,
+                contact: parse_id(&field_text(&fields, "contact")?)?,
+            }),
+            "unshare" => Some(Req::Unshare {
+                path: field_text(&fields, "path")?,
+                contact: parse_id(&field_text(&fields, "contact")?)?,
+            }),
             "restore" => Some(Req::Restore {
                 path: field_text(&fields, "path")?,
             }),
@@ -876,6 +1180,14 @@ fn parse_post(content_type: &str, body: &[u8]) -> Option<Req> {
         }),
         "delete" => Some(Req::Delete {
             path: form_value(text, "path")?,
+        }),
+        "share" => Some(Req::Share {
+            path: form_value(text, "path")?,
+            contact: parse_id(&form_value(text, "contact")?)?,
+        }),
+        "unshare" => Some(Req::Unshare {
+            path: form_value(text, "path")?,
+            contact: parse_id(&form_value(text, "contact")?)?,
         }),
         "restore" => Some(Req::Restore {
             path: form_value(text, "path")?,
@@ -1073,6 +1385,82 @@ mod tests {
         assert!(html.contains("Delete"));
         assert!(html.contains("Trash"));
         assert!(!html.contains("plan.txt"));
+        assert!(html.contains("id=\"shared\""));
+        assert!(html.contains("No one has shared a file with you."));
+    }
+
+    #[test]
+    fn the_page_can_share_a_file_with_a_contact() {
+        let dir = std::env::temp_dir().join(format!(
+            "pnet-drive-share-page-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open(&dir).unwrap();
+        store.put_file("notes.txt", b"hello", &[0u8; 16]).unwrap();
+        let mut drive = Drive::from_store(&store);
+        let mut book = ShareBook::open(&dir).unwrap();
+        let ada = Person {
+            id: [2u8; 16],
+            alias: "Ada".into(),
+        };
+        let listed = String::from_utf8(handle_with(
+            &mut drive,
+            &mut store,
+            &mut book,
+            std::slice::from_ref(&ada),
+            b"GET /?raw=1 HTTP/1.1\r\n\r\n",
+        ))
+        .unwrap();
+        assert!(listed.contains("Share with"));
+        assert!(listed.contains("Ada"));
+        assert!(listed.contains("value=\"notes.txt\""));
+        let contact = hex_id(&ada.id);
+        let body = format!("action=share&path=notes.txt&contact={contact}");
+        let mut req = format!(
+            "POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(body.as_bytes());
+        let shared = handle_with(
+            &mut drive,
+            &mut store,
+            &mut book,
+            std::slice::from_ref(&ada),
+            &req,
+        );
+        assert!(std::str::from_utf8(&shared).unwrap().starts_with("HTTP/1.1 303"));
+        let again = String::from_utf8(handle_with(
+            &mut drive,
+            &mut store,
+            &mut book,
+            std::slice::from_ref(&ada),
+            b"GET /?raw=1&partial=1 HTTP/1.1\r\n\r\n",
+        ))
+        .unwrap();
+        assert!(again.contains("Unshare"));
+        assert!(again.contains(&contact));
+
+        let packet = crate::wire::encode_share(&Notice::FolderAdded {
+            id: 4,
+            path: "pics".into(),
+            device: [3u8; 16],
+        });
+        book.set_alias(ada.id, "Ada");
+        book.incoming(&mut store, &drive, ada.id, [3u8; 16], [4u8; 16], &packet);
+        let shown = String::from_utf8(handle_with(
+            &mut drive,
+            &mut store,
+            &mut book,
+            &[ada],
+            b"GET /?raw=1 HTTP/1.1\r\n\r\n",
+        ))
+        .unwrap();
+        assert!(shown.contains("id=\"shared\""));
+        assert!(shown.contains("pics"));
+        assert!(shown.contains("data-path=\"shared/"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

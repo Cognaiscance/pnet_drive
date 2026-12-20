@@ -4,7 +4,7 @@ One user's files, kept by the server and copied into a folder on each of that us
 
 pNet carries the bytes. It does not store the files. `drive-client` and `drive-server` are different app aliases. The protocol is `application/drive`. Payloads start with a version byte and a type byte and stay inside one app datagram (under 4096 bytes; file bytes travel in chunks of at most 2048).
 
-This is this user's own devices and that user's server. Sharing a folder with another pNet user, file previews, office editing, and selective sync of only some folders are out of scope.
+This is this user's own devices and that user's server. A file shared with a contact stays on the two servers. The client does not keep a copy. File previews, office editing, and selective sync of only some folders are out of scope.
 
 ## Roles
 

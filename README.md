@@ -7,7 +7,7 @@ pNet only carries the bytes. The two programs register as different apps and sha
 | Program | Where it runs | What it does |
 |---------|----------------|--------------|
 | `drive-client` | Every device that should keep a copy | Watches `~/Drive`. It sends one notice per filesystem action and retries until the server accepts it. It writes a file when it has asked the server for the bytes, and it removes a path the server's map no longer has. |
-| `drive-server` | Server-grade nodes | Opens the file store and mounts `/apps/drive/`. The page lists the map, marks a file that is still being fetched, and refreshes when the map changes. It can upload, download, create a folder, and delete a file. Deleted files stay in Trash for 2 days. |
+| `drive-server` | Server-grade nodes | Opens the file store and mounts `/apps/drive/`. The page lists the map, marks a file that is still being fetched, and refreshes when the map changes. It can upload, download, create a folder, delete a file, and share a file or folder with a contact. Shared files stay on the servers. Deleted files stay in Trash for 2 days. |
 
 The steps are in [descriptions/action-plan.md](descriptions/action-plan.md).
 
